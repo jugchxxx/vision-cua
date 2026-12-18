@@ -74,7 +74,7 @@ namespace VisionCUA
                     {
                         ["protocolVersion"] = proto,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.4" },
+                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.5" },
                         ["instructions"] =
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` by default — never moves the user's cursor or steals focus). " +
@@ -388,6 +388,17 @@ namespace VisionCUA
             return (CaptureTarget.ForPrimaryDisplay(), null, null, null);
         }
 
+        private static (Rectangle bounds, IntPtr hwnd, string? appName, bool controllingComputer) ResolveHudTarget(
+            CaptureTarget target, Rectangle fallbackBounds, string? fallbackApp, bool fullControl)
+        {
+            if (!target.IsDisplay)
+                return (fallbackBounds, target.Hwnd, fallbackApp, fullControl);
+            var front = WindowManager.Shared.ListWindows().FirstOrDefault(w => w.IsFrontmost);
+            if (front != null)
+                return (front.Bounds, new IntPtr(front.WindowID), front.AppName, true);
+            return (fallbackBounds, IntPtr.Zero, null, true);
+        }
+
         private async Task<JsonObject> HandleLookAsync(JsonObject args)
         {
             var sw = Stopwatch.StartNew();
@@ -413,7 +424,7 @@ namespace VisionCUA
                     double clamped = Math.Clamp(watchSec.Value, 0.4, 15.0);
                     if (showOverlay && winInfo != null)
                     {
-                        OverlayHUD.Shared.ShowWindowGlow(winInfo.Bounds, "recording ●", true, new IntPtr(winInfo.WindowID));
+                        OverlayHUD.Shared.ShowWindowGlow(winInfo.Bounds, "recording ●", winInfo.AppName, false, true, new IntPtr(winInfo.WindowID));
                     }
                     KillSwitch.Shared.EnsureStarted();
                     KillSwitch.Shared.Reset();
@@ -434,8 +445,9 @@ namespace VisionCUA
                 {
                     if (showOverlay)
                     {
-                        OverlayHUD.Shared.ShowWindowGlow(raw.bounds, isDone ? "done ✓" : (zoomNums != null ? "zoomed · thinking…" : "thinking…"), false, target.IsDisplay ? IntPtr.Zero : target.Hwnd);
-                        OverlayHUD.Shared.EnsureCursorVisible(raw.bounds);
+                        var hud = ResolveHudTarget(target, raw.bounds, raw.appName, false);
+                        OverlayHUD.Shared.ShowWindowGlow(hud.bounds, isDone ? "done ✓" : (zoomNums != null ? "zoomed · thinking…" : "thinking…"), hud.appName, hud.controllingComputer, false, hud.hwnd);
+                        OverlayHUD.Shared.EnsureCursorVisible(hud.bounds);
                         OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 24.0);
                     }
 
@@ -524,9 +536,10 @@ namespace VisionCUA
                 IntPtr targetHwnd = isWin ? target.Hwnd : IntPtr.Zero;
                 int targetPid = isWin ? target.Pid : 0;
 
+                var hud = ResolveHudTarget(target, activeVP.TargetBounds, activeVP.AppName, !background);
                 if (showOverlay)
                 {
-                    OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, wantRecord ? "recording ●" : (background ? "background active" : "acting"), wantRecord, targetHwnd);
+                    OverlayHUD.Shared.ShowWindowGlow(hud.bounds, wantRecord ? "recording ●" : (background ? "working…" : "acting…"), hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                 }
 
                 MicroVideoRecorder? recorder = null;
@@ -571,7 +584,7 @@ namespace VisionCUA
                             string method = GetStringOpt(step, "method") ?? "auto";
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}clicking{(wantRecord ? " ●" : "")}", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}clicking{(wantRecord ? " ●" : "")}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.GlideCursor(pt, 80);
                                 await Task.Delay(45);
                                 OverlayHUD.Shared.PulseClick(pt, btn, cnt);
@@ -611,7 +624,7 @@ namespace VisionCUA
                             bool trackHud = showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen;
                             if (trackHud)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}{(btn == "middle" ? "orbiting" : "dragging")}", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}{(btn == "middle" ? "orbiting" : "dragging")}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.PulseClick(fPt, btn, 1);
                             }
                             outcomes.Add(InputEngine.Shared.Drag(fPt, tPt, btn, mods, dur, background, targetHwnd,
@@ -629,7 +642,7 @@ namespace VisionCUA
                             var mods = GetStringArray(step, "modifiers");
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}scrolling", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}scrolling", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.GlideCursor(pt, 80);
                                 string arrow = dy < 0 ? "↓" : (dy > 0 ? "↑" : (dx < 0 ? "←" : "→"));
                                 string pref = mods.Length > 0 ? string.Join("+", mods) + "+" : "";
@@ -647,7 +660,7 @@ namespace VisionCUA
                             string method = GetStringOpt(step, "method") ?? "auto";
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}typing", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}typing", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌨ {text}", "type");
                             }
                             outcomes.Add(InputEngine.Shared.TypeText(text, replace, background, targetHwnd, targetPid, lastPoint, method));
@@ -660,7 +673,7 @@ namespace VisionCUA
                             if (text == null) { outcomes.Add(new StepOutcome { Op = "paste", Ok = false, Backend = "error", Detail = "Missing text" }); continue; }
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}pasting", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}pasting", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"📋 {text}", "type");
                             }
                             outcomes.Add(InputEngine.Shared.PasteText(text, background, targetHwnd));
@@ -675,7 +688,7 @@ namespace VisionCUA
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
                                 string lbl = mods.Length == 0 ? keySpec : string.Join("+", mods) + "+" + keySpec;
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}key {lbl}", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}key {lbl}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌘ {lbl}", "key");
                             }
                             outcomes.Add(InputEngine.Shared.PressKey(keySpec, mods, background, targetHwnd));
@@ -692,7 +705,7 @@ namespace VisionCUA
                             }
                             if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
                             {
-                                OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, $"{stepTag}menu", wantRecord, targetHwnd);
+                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}menu", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
                                 OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"☰ {string.Join(" › ", path)}", "key");
                             }
                             var (mOk, mDet) = WindowManager.Shared.InvokeMenuBar(targetHwnd, path);
@@ -727,8 +740,8 @@ namespace VisionCUA
 
                 if (showOverlay && !aborted)
                 {
-                    OverlayHUD.Shared.ShowWindowGlow(activeVP.TargetBounds, isDone ? "done ✓" : "thinking…", false, targetHwnd);
-                    OverlayHUD.Shared.EnsureCursorVisible(activeVP.TargetBounds);
+                    OverlayHUD.Shared.ShowWindowGlow(hud.bounds, isDone ? "done ✓" : "thinking…", hud.appName, hud.controllingComputer, false, hud.hwnd);
+                    OverlayHUD.Shared.EnsureCursorVisible(hud.bounds);
                     OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 24.0);
                 }
 

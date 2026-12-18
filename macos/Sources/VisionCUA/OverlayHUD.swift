@@ -80,13 +80,18 @@ private final class InnerWindowGlowView: NSView {
     private let coreMask = CAShapeLayer()
     private let filamentLayer = CAShapeLayer()
 
-    // Frosted glass status pill tucked neatly inside top-center below titlebar
+    // Enlarged frosted-glass top banner pill ("AGY is using <App>" / "AGY is controlling computer")
     private let pillLayer = CALayer()
+    private let pillRimHost = CALayer()
+    private let pillRimGrad = CAGradientLayer()
+    private let pillRimMask = CAShapeLayer()
     private let pillGlowDot = CALayer()
     private let pillDotGrad = CAGradientLayer()
-    private let statusTextLayer = CATextLayer()
+    private let bannerTextLayer = CATextLayer()
 
     private var isRecordingStyle = false
+    private var lastAppName: String? = nil
+    private var lastControllingComputer: Bool = false
     private var lastOccludersLocal: [CGRect] = []
 
     override init(frame: NSRect) {
@@ -167,29 +172,31 @@ private final class InnerWindowGlowView: NSView {
         }
         contentRoot.addSublayer(filamentLayer)
 
-        // Frosted glass pill inside the top-center of the window
-        pillLayer.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.11, alpha: 0.84).cgColor
-        pillLayer.cornerRadius = 12.5
-        pillLayer.borderWidth = 0.9
-        pillLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.24).cgColor
+        // Enlarged frosted-glass header pill right at top-center of window
+        pillLayer.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.095, alpha: 0.92).cgColor
+        pillLayer.cornerRadius = 17.0
         pillLayer.shadowColor = NSColor.black.cgColor
-        pillLayer.shadowOpacity = 0.45
-        pillLayer.shadowRadius = 10
-        pillLayer.shadowOffset = CGSize(width: 0, height: -2)
+        pillLayer.shadowOpacity = 0.52
+        pillLayer.shadowRadius = 12
+        pillLayer.shadowOffset = CGSize(width: 0, height: -2.5)
         contentRoot.addSublayer(pillLayer)
 
+        configureConic(pillRimGrad, colors: GoogleLight.ringColors, locations: GoogleLight.ringLocations)
+        pillRimMask.fillColor = nil
+        pillRimMask.strokeColor = NSColor.white.cgColor
+        pillRimMask.lineWidth = 1.45
+        pillRimHost.mask = pillRimMask
+        pillRimHost.addSublayer(pillRimGrad)
+        pillLayer.addSublayer(pillRimHost)
+
         configureConic(pillDotGrad, colors: GoogleLight.ringColors, locations: GoogleLight.ringLocations)
-        pillGlowDot.cornerRadius = 4.5
         pillGlowDot.masksToBounds = true
         pillGlowDot.addSublayer(pillDotGrad)
         pillLayer.addSublayer(pillGlowDot)
 
-        statusTextLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        statusTextLayer.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        statusTextLayer.fontSize = 11
-        statusTextLayer.foregroundColor = NSColor(calibratedWhite: 0.97, alpha: 0.97).cgColor
-        statusTextLayer.alignmentMode = .left
-        pillLayer.addSublayer(statusTextLayer)
+        bannerTextLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        bannerTextLayer.alignmentMode = .left
+        pillLayer.addSublayer(bannerTextLayer)
 
         startAnimations()
     }
@@ -204,6 +211,14 @@ private final class InnerWindowGlowView: NSView {
         ambientGrad.add(spin, forKey: "googleFlow")
         midGrad.add(spin, forKey: "googleFlow")
         coreGrad.add(spin, forKey: "googleFlow")
+
+        let rimSpin = CABasicAnimation(keyPath: "transform.rotation.z")
+        rimSpin.fromValue = 0.0
+        rimSpin.toValue = Double.pi * 2.0
+        rimSpin.duration = 3.6
+        rimSpin.repeatCount = .infinity
+        rimSpin.isRemovedOnCompletion = false
+        pillRimGrad.add(rimSpin, forKey: "pillRimFlow")
 
         let dotSpin = CABasicAnimation(keyPath: "transform.rotation.z")
         dotSpin.fromValue = 0.0
@@ -224,7 +239,23 @@ private final class InnerWindowGlowView: NSView {
         ambientHost.add(breathe, forKey: "lightBreathe")
     }
 
-    func update(status: String, recording: Bool, occludersLocalAppKit: [CGRect]) {
+    private static func buildGeminiSparkleMask(size: CGFloat) -> CAShapeLayer {
+        let cx = size / 2.0, cy = size / 2.0, r = size * 0.46, c = r * 0.15
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: cx, y: cy + r))
+        path.addCurve(to: CGPoint(x: cx + r, y: cy), control1: CGPoint(x: cx + c, y: cy + c * 2.1), control2: CGPoint(x: cx + c * 2.1, y: cy + c))
+        path.addCurve(to: CGPoint(x: cx, y: cy - r), control1: CGPoint(x: cx + c * 2.1, y: cy - c), control2: CGPoint(x: cx + c, y: cy - c * 2.1))
+        path.addCurve(to: CGPoint(x: cx - r, y: cy), control1: CGPoint(x: cx - c, y: cy - c * 2.1), control2: CGPoint(x: cx - c * 2.1, y: cy - c))
+        path.addCurve(to: CGPoint(x: cx, y: cy + r), control1: CGPoint(x: cx - c * 2.1, y: cy + c), control2: CGPoint(x: cx - c, y: cy + c * 2.1))
+        path.closeSubpath()
+        let mask = CAShapeLayer()
+        mask.path = path
+        return mask
+    }
+
+    func update(appName: String?, controllingComputer: Bool, recording: Bool, occludersLocalAppKit: [CGRect]) {
+        lastAppName = appName
+        lastControllingComputer = controllingComputer
         lastOccludersLocal = occludersLocalAppKit
 
         CATransaction.begin()
@@ -237,16 +268,32 @@ private final class InnerWindowGlowView: NSView {
             ambientGrad.colors = cols; ambientGrad.locations = locs
             midGrad.colors = cols; midGrad.locations = locs
             coreGrad.colors = cols; coreGrad.locations = locs
+            pillRimGrad.colors = cols; pillRimGrad.locations = locs
             pillDotGrad.colors = cols; pillDotGrad.locations = locs
         }
 
-        let label = "VisionCUA · \(status)"
-        statusTextLayer.string = label
+        // Rich two-tone banner label: "AGY is using <App>" or "AGY is controlling computer"
+        let boldFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        let medFont = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        let whiteAttr: [NSAttributedString.Key: Any] = [.font: boldFont, .foregroundColor: NSColor.white]
+        let mutedAttr: [NSAttributedString.Key: Any] = [.font: medFont, .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.78, blue: 0.89, alpha: 0.96)]
 
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold)]
-        let textW = ceil((label as NSString).size(withAttributes: attrs).width)
-        let pillW = textW + 30
-        let pillH: CGFloat = 25
+        let attrStr = NSMutableAttributedString()
+        attrStr.append(NSAttributedString(string: "AGY", attributes: whiteAttr))
+        let cleanApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if controllingComputer || cleanApp.isEmpty || cleanApp.lowercased() == "screen" {
+            attrStr.append(NSAttributedString(string: recording ? " is recording " : " is ", attributes: mutedAttr))
+            attrStr.append(NSAttributedString(string: recording ? "computer" : "controlling computer", attributes: whiteAttr))
+        } else {
+            attrStr.append(NSAttributedString(string: recording ? " is recording " : " is using ", attributes: mutedAttr))
+            attrStr.append(NSAttributedString(string: cleanApp, attributes: whiteAttr))
+        }
+        bannerTextLayer.string = attrStr
+
+        let textSize = attrStr.size()
+        let textW = ceil(textSize.width)
+        let pillH: CGFloat = 34.0
+        let pillW = textW + 46.0
 
         let w = bounds.width
         let h = bounds.height
@@ -284,29 +331,40 @@ private final class InnerWindowGlowView: NSView {
             g.position = center
         }
 
-        // Status pill tucked cleanly INSIDE top-center (just below macOS titlebar so never clipped!)
-        let topInset: CGFloat = (h > 140) ? 32.0 : 8.0
+        // Top-center Dynamic-Island banner pill tucked neatly at the very top inside the window
+        let topInset: CGFloat = (h > 120) ? 10.0 : 6.0
         let px = (w - pillW) / 2.0
-        let py = max(8.0, h - topInset - pillH)
+        let py = max(6.0, h - topInset - pillH)
         pillLayer.frame = CGRect(x: px, y: py, width: pillW, height: pillH)
-        pillGlowDot.frame = CGRect(x: 9, y: (pillH - 9) / 2, width: 9, height: 9)
-        pillDotGrad.frame = CGRect(x: -3, y: -3, width: 15, height: 15)
-        statusTextLayer.frame = CGRect(x: 23, y: 4.5, width: textW + 6, height: 16)
+        pillLayer.cornerRadius = pillH / 2.0
+
+        pillRimHost.frame = CGRect(x: 0, y: 0, width: pillW, height: pillH)
+        let pillDiag = hypot(pillW, pillH) + 12.0
+        pillRimGrad.bounds = CGRect(x: 0, y: 0, width: pillDiag, height: pillDiag)
+        pillRimGrad.position = CGPoint(x: pillW / 2.0, y: pillH / 2.0)
+        pillRimMask.path = CGPath(roundedRect: CGRect(x: 0.8, y: 0.8, width: pillW - 1.6, height: pillH - 1.6), cornerWidth: pillH / 2.0 - 0.8, cornerHeight: pillH / 2.0 - 0.8, transform: nil)
+
+        let iconSize: CGFloat = recording ? 10.0 : 15.0
+        pillGlowDot.frame = CGRect(x: 13.0, y: (pillH - iconSize) / 2.0, width: iconSize, height: iconSize)
+        pillGlowDot.cornerRadius = recording ? iconSize / 2.0 : 0.0
+        pillGlowDot.mask = recording ? nil : Self.buildGeminiSparkleMask(size: iconSize)
+        pillDotGrad.frame = CGRect(x: -4, y: -4, width: iconSize + 8, height: iconSize + 8)
+
+        bannerTextLayer.frame = CGRect(x: 33.0, y: (pillH - ceil(textSize.height)) / 2.0 - 0.5, width: textW + 6.0, height: ceil(textSize.height) + 2.0)
 
         CATransaction.commit()
     }
 
     override func layout() {
         super.layout()
-        let cur = (statusTextLayer.string as? String)?.replacingOccurrences(of: "VisionCUA · ", with: "") ?? "active"
-        update(status: cur, recording: isRecordingStyle, occludersLocalAppKit: lastOccludersLocal)
+        update(appName: lastAppName, controllingComputer: lastControllingComputer, recording: isRecordingStyle, occludersLocalAppKit: lastOccludersLocal)
     }
 }
 
-// MARK: - Virtual Cursor with Google Light Orb + Luminous Click Ripples + Step Toast
+// MARK: - Virtual Cursor with Google Light Orb + Enlarged Status Bubble + Click Ripples
 
 private final class VirtualCursorView: NSView {
-    static let canvasSize: CGFloat = 260.0
+    static let canvasSize: CGFloat = 520.0
     static let tipOffset = CGPoint(x: canvasSize / 2, y: canvasSize / 2)
 
     private let auraWrapper = CALayer()
@@ -314,6 +372,10 @@ private final class VirtualCursorView: NSView {
     private let rippleContainer = CALayer()
     private let cursorContainer = CALayer()
     private let badgeLayer = CALayer()
+    private let badgeRimHost = CALayer()
+    private let badgeRimGrad = CAGradientLayer()
+    private let badgeRimMask = CAShapeLayer()
+    private let badgeStarGrad = CAGradientLayer()
     private let badgeText = CATextLayer()
     private let toastLayer = CALayer()
     private let toastText = CATextLayer()
@@ -506,38 +568,26 @@ private final class VirtualCursorView: NSView {
             rimGrad.add(rimSpin, forKey: "rimSpin")
         }
 
-        // Sleek frosted-glass AGY pill with animated Google 4-color border + crisp vector 4-point Gemini sparkle
-        let pillW: CGFloat = 46.0
-        let pillH: CGFloat = 17.0
-        badgeLayer.frame = CGRect(x: tip.x + 14.0, y: tip.y - 36.0, width: pillW, height: pillH)
+        // Enlarged, super-readable frosted-glass status bubble right beside the dart ("✦ AGY · clicking")
+        let pillH: CGFloat = 26.0
         badgeLayer.cornerRadius = pillH / 2.0
-        badgeLayer.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.09, alpha: 0.93).cgColor
+        badgeLayer.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.095, alpha: 0.94).cgColor
         badgeLayer.shadowColor = NSColor.black.cgColor
-        badgeLayer.shadowOpacity = 0.52
-        badgeLayer.shadowRadius = 4.5
-        badgeLayer.shadowOffset = CGSize(width: 0, height: -1.5)
+        badgeLayer.shadowOpacity = 0.56
+        badgeLayer.shadowRadius = 7.0
+        badgeLayer.shadowOffset = CGSize(width: 0, height: -2.0)
 
-        // Animated Google 4-color stroke ring around the pill
-        let pillRimHost = CALayer()
-        pillRimHost.frame = CGRect(x: 0, y: 0, width: pillW, height: pillH)
-        let pillRimGrad = CAGradientLayer()
-        pillRimGrad.type = .conic
-        pillRimGrad.startPoint = CGPoint(x: 0.5, y: 0.5)
-        pillRimGrad.endPoint = CGPoint(x: 1.0, y: 0.5)
-        pillRimGrad.colors = GoogleLight.ringColors
-        pillRimGrad.locations = GoogleLight.ringLocations
-        let pillDiag = hypot(pillW, pillH) + 8
-        pillRimGrad.bounds = CGRect(x: 0, y: 0, width: pillDiag, height: pillDiag)
-        pillRimGrad.position = CGPoint(x: pillW / 2, y: pillH / 2)
-        pillRimHost.addSublayer(pillRimGrad)
-
-        let pillRimMask = CAShapeLayer()
-        pillRimMask.path = CGPath(roundedRect: CGRect(x: 0.6, y: 0.6, width: pillW - 1.2, height: pillH - 1.2), cornerWidth: pillH / 2 - 0.6, cornerHeight: pillH / 2 - 0.6, transform: nil)
-        pillRimMask.fillColor = nil
-        pillRimMask.strokeColor = NSColor.white.cgColor
-        pillRimMask.lineWidth = 1.15
-        pillRimHost.mask = pillRimMask
-        badgeLayer.addSublayer(pillRimHost)
+        badgeRimGrad.type = .conic
+        badgeRimGrad.startPoint = CGPoint(x: 0.5, y: 0.5)
+        badgeRimGrad.endPoint = CGPoint(x: 1.0, y: 0.5)
+        badgeRimGrad.colors = GoogleLight.ringColors
+        badgeRimGrad.locations = GoogleLight.ringLocations
+        badgeRimMask.fillColor = nil
+        badgeRimMask.strokeColor = NSColor.white.cgColor
+        badgeRimMask.lineWidth = 1.35
+        badgeRimHost.mask = badgeRimMask
+        badgeRimHost.addSublayer(badgeRimGrad)
+        badgeLayer.addSublayer(badgeRimHost)
 
         let pillSpin = CABasicAnimation(keyPath: "transform.rotation.z")
         pillSpin.fromValue = 0.0
@@ -545,11 +595,11 @@ private final class VirtualCursorView: NSView {
         pillSpin.duration = 3.4
         pillSpin.repeatCount = .infinity
         pillSpin.isRemovedOnCompletion = false
-        pillRimGrad.add(pillSpin, forKey: "pillSpin")
+        badgeRimGrad.add(pillSpin, forKey: "pillSpin")
 
-        // True vector 4-point Gemini sparkle (astroid Bezier) filled with diagonal Google 4-color gradient
+        // Crisp vector 4-point Gemini sparkle inside the enlarged cursor bubble
         let starPath = CGMutablePath()
-        let cx: CGFloat = 10.5, cy: CGFloat = pillH / 2.0, r: CGFloat = 4.3, c: CGFloat = 0.65
+        let cx: CGFloat = 13.5, cy: CGFloat = pillH / 2.0, r: CGFloat = 5.4, c: CGFloat = 0.82
         starPath.move(to: CGPoint(x: cx, y: cy + r))
         starPath.addCurve(to: CGPoint(x: cx + r, y: cy), control1: CGPoint(x: cx + c, y: cy + c * 2.1), control2: CGPoint(x: cx + c * 2.1, y: cy + c))
         starPath.addCurve(to: CGPoint(x: cx, y: cy - r), control1: CGPoint(x: cx + c * 2.1, y: cy - c), control2: CGPoint(x: cx + c, y: cy - c * 2.1))
@@ -557,30 +607,25 @@ private final class VirtualCursorView: NSView {
         starPath.addCurve(to: CGPoint(x: cx, y: cy + r), control1: CGPoint(x: cx - c * 2.1, y: cy + c), control2: CGPoint(x: cx - c, y: cy + c * 2.1))
         starPath.closeSubpath()
 
-        let starGrad = CAGradientLayer()
-        starGrad.frame = CGRect(x: 0, y: 0, width: 20, height: pillH)
-        starGrad.colors = [GoogleLight.blue, GoogleLight.red, GoogleLight.yellow, GoogleLight.green]
-        starGrad.startPoint = CGPoint(x: 0.25, y: 0.85)
-        starGrad.endPoint = CGPoint(x: 0.85, y: 0.15)
+        badgeStarGrad.frame = CGRect(x: 0, y: 0, width: 26, height: pillH)
+        badgeStarGrad.colors = [GoogleLight.blue, GoogleLight.red, GoogleLight.yellow, GoogleLight.green]
+        badgeStarGrad.startPoint = CGPoint(x: 0.25, y: 0.85)
+        badgeStarGrad.endPoint = CGPoint(x: 0.85, y: 0.15)
         let starMask = CAShapeLayer()
         starMask.path = starPath
-        starGrad.mask = starMask
-        badgeLayer.addSublayer(starGrad)
+        badgeStarGrad.mask = starMask
+        badgeLayer.addSublayer(badgeStarGrad)
 
-        badgeText.string = "AGY"
         badgeText.contentsScale = scale
-        let roundedFont = NSFont.systemFont(ofSize: 8.6, weight: .bold)
-        badgeText.font = roundedFont
-        badgeText.fontSize = 8.6
-        badgeText.foregroundColor = NSColor.white.cgColor
         badgeText.alignmentMode = .left
-        badgeText.frame = CGRect(x: 17.5, y: 2.3, width: 26, height: 12)
         badgeLayer.addSublayer(badgeText)
         cursorContainer.addSublayer(badgeLayer)
 
-        toastLayer.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.10, alpha: 0.92).cgColor
-        toastLayer.cornerRadius = 9.0
-        toastLayer.borderWidth = 1.0
+        updateStatus("thinking…", recording: false)
+
+        toastLayer.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.10, alpha: 0.93).cgColor
+        toastLayer.cornerRadius = 10.0
+        toastLayer.borderWidth = 1.1
         toastLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
         toastLayer.shadowColor = NSColor.black.cgColor
         toastLayer.shadowOpacity = 0.5
@@ -590,11 +635,53 @@ private final class VirtualCursorView: NSView {
         root.addSublayer(toastLayer)
 
         toastText.contentsScale = scale
-        toastText.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        toastText.fontSize = 10.5
+        toastText.font = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .semibold)
+        toastText.fontSize = 11.0
         toastText.foregroundColor = NSColor.white.cgColor
         toastText.alignmentMode = .center
         toastLayer.addSublayer(toastText)
+    }
+
+    func updateStatus(_ status: String, recording: Bool) {
+        let tip = Self.tipOffset
+        let clean = String(status.trimmingCharacters(in: .whitespacesAndNewlines).prefix(28))
+
+        let boldFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        let semiFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let agyAttr: [NSAttributedString.Key: Any] = [.font: boldFont, .foregroundColor: NSColor.white]
+        let sepAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor(calibratedRed: 0.58, green: 0.65, blue: 0.78, alpha: 0.90)]
+        let stAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.95, blue: 1.0, alpha: 0.98)]
+
+        let attr = NSMutableAttributedString(string: "AGY", attributes: agyAttr)
+        if !clean.isEmpty {
+            attr.append(NSAttributedString(string: " · ", attributes: sepAttr))
+            attr.append(NSAttributedString(string: clean, attributes: stAttr))
+        }
+
+        let textSize = attr.size()
+        let textW = ceil(textSize.width)
+        let pillH: CGFloat = 26.0
+        let pillW = max(64.0, min(230.0, textW + 38.0))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let cols = recording ? GoogleLight.recordingColors : GoogleLight.ringColors
+        let locs = recording ? GoogleLight.recordingLocations : GoogleLight.ringLocations
+        badgeRimGrad.colors = cols
+        badgeRimGrad.locations = locs
+
+        badgeLayer.frame = CGRect(x: tip.x + 15.0, y: tip.y - 45.0, width: pillW, height: pillH)
+        badgeRimHost.frame = CGRect(x: 0, y: 0, width: pillW, height: pillH)
+        let diag = hypot(pillW, pillH) + 10.0
+        badgeRimGrad.bounds = CGRect(x: 0, y: 0, width: diag, height: diag)
+        badgeRimGrad.position = CGPoint(x: pillW / 2.0, y: pillH / 2.0)
+        badgeRimMask.path = CGPath(roundedRect: CGRect(x: 0.7, y: 0.7, width: pillW - 1.4, height: pillH - 1.4), cornerWidth: pillH / 2.0 - 0.7, cornerHeight: pillH / 2.0 - 0.7, transform: nil)
+
+        badgeText.string = attr
+        badgeText.frame = CGRect(x: 24.5, y: (pillH - ceil(textSize.height)) / 2.0 - 0.5, width: pillW - 32.0, height: ceil(textSize.height) + 2.0)
+
+        CATransaction.commit()
     }
 
     func pulseClick(color: CGColor, rings: Int = 1) {
@@ -704,7 +791,7 @@ private final class VirtualCursorView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         toastLayer.borderColor = borderColor.copy(alpha: 0.78)
-        toastLayer.frame = CGRect(x: tip.x + 16, y: tip.y - 68, width: w, height: h)
+        toastLayer.frame = CGRect(x: tip.x + 15, y: tip.y - 77, width: w, height: h)
         toastText.string = clean
         toastText.frame = CGRect(x: 0, y: 4.5, width: w, height: 15)
         CATransaction.commit()
@@ -732,6 +819,8 @@ final class OverlayHUD {
     private var cursorView: VirtualCursorView?
 
     private var currentCursorAppKit: NSPoint?
+    private var currentStatusText: String = "thinking…"
+    private var currentRecording: Bool = false
     private var glideTimer: DispatchSourceTimer?
     private var fadeWorkItem: DispatchWorkItem?
     private var currentOccludersQuartz: [CGRect] = []
@@ -810,6 +899,7 @@ final class OverlayHUD {
         }
         let p = HUDPanel(frame: NSRect(origin: origin, size: NSSize(width: sz, height: sz)))
         let v = VirtualCursorView(frame: NSRect(origin: .zero, size: NSSize(width: sz, height: sz)))
+        v.updateStatus(currentStatusText, recording: currentRecording)
         p.contentView = v
         p.alphaValue = 0.0
         cursorPanel = p
@@ -818,7 +908,14 @@ final class OverlayHUD {
         return (p, v)
     }
 
-    func showWindowGlow(quartzBounds: CGRect, status: String, recording: Bool = false, targetWindowID: CGWindowID? = nil) {
+    func showWindowGlow(
+        quartzBounds: CGRect,
+        status: String,
+        appName: String? = nil,
+        controllingComputer: Bool = false,
+        recording: Bool = false,
+        targetWindowID: CGWindowID? = nil
+    ) {
         guard enabled else { return }
 
         var occluders: [CGRect] = []
@@ -842,9 +939,12 @@ final class OverlayHUD {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.currentOccludersQuartz = occluders
+            self.currentStatusText = status
+            self.currentRecording = recording
             self.cancelFadeOut()
             let (panel, view) = self.ensureBorderPanel(quartzBounds: quartzBounds)
-            view.update(status: status, recording: recording, occludersLocalAppKit: localOcc)
+            view.update(appName: appName, controllingComputer: controllingComputer, recording: recording, occludersLocalAppKit: localOcc)
+            self.cursorView?.updateStatus(status, recording: recording)
             panel.level = .floating
             panel.orderFrontRegardless()
             // Keep cursor panel strictly above border panel if visible
@@ -1041,7 +1141,9 @@ final class OverlayHUD {
         guard enabled else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.borderView?.update(status: "aborted (Esc×2)", recording: true, occludersLocalAppKit: [])
+            self.currentStatusText = "aborted (Esc×2)"
+            self.currentRecording = true
+            self.cursorView?.updateStatus("aborted (Esc×2)", recording: true)
             self.cursorView?.showToast("✕ Aborted", borderColor: GoogleLight.red)
             self.scheduleFadeOut(after: 0.65)
         }

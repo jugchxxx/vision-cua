@@ -124,6 +124,8 @@ namespace VisionCUA
         private Rectangle _targetBounds = Rectangle.Empty;
         private List<Rectangle> _occluders = new List<Rectangle>();
         private string _status = "thinking…";
+        private string? _appName = null;
+        private bool _controllingComputer = false;
         private bool _recording = false;
         private long _fadeStartMs = long.MaxValue;
         private double _alpha = 0.0;
@@ -196,7 +198,13 @@ namespace VisionCUA
             }
         }
 
-        public void ShowWindowGlow(Rectangle bounds, string status, bool recording = false, IntPtr targetHwnd = default)
+        public void ShowWindowGlow(
+            Rectangle bounds,
+            string status,
+            string? appName = null,
+            bool controllingComputer = false,
+            bool recording = false,
+            IntPtr targetHwnd = default)
         {
             if (!_enabled) return;
             EnsureStarted();
@@ -225,6 +233,8 @@ namespace VisionCUA
                 _targetBounds = bounds;
                 _occluders = occluders;
                 _status = status;
+                _appName = appName;
+                _controllingComputer = controllingComputer;
                 _recording = recording;
                 _active = true;
                 _fadeStartMs = long.MaxValue;
@@ -371,6 +381,8 @@ namespace VisionCUA
             Rectangle bounds;
             List<Rectangle> occ;
             string status;
+            string? appName;
+            bool controllingComputer;
             bool recording;
             bool showCursor;
             PointF cursorPt;
@@ -422,6 +434,8 @@ namespace VisionCUA
                 bounds = _targetBounds;
                 occ = new List<Rectangle>(_occluders);
                 status = _status;
+                appName = _appName;
+                controllingComputer = _controllingComputer;
                 recording = _recording;
                 showCursor = _cursorVisible && !IsOccludedUnlocked(_cursorCur);
                 cursorPt = _cursorCur;
@@ -435,11 +449,11 @@ namespace VisionCUA
             if (!active || bounds.Width < 20 || bounds.Height < 20) return;
 
             double phase = (now / 1000.0) * (Math.PI * 2.0 / (recording ? 2.4 : 4.2));
-            RenderBorderFrame(bounds, occ, status, recording, phase, masterAlpha);
+            RenderBorderFrame(bounds, occ, appName, controllingComputer, recording, phase, masterAlpha);
 
             if (showCursor)
             {
-                RenderCursorFrame(cursorPt, phase, masterAlpha, ripples, toastText, toastColor, toastAge, now);
+                RenderCursorFrame(cursorPt, status, recording, phase, masterAlpha, ripples, toastText, toastColor, toastAge, now);
             }
             else
             {
@@ -464,7 +478,7 @@ namespace VisionCUA
                 (int)(c1.B + (c2.B - c1.B) * frac));
         }
 
-        private void RenderBorderFrame(Rectangle bounds, List<Rectangle> occ, string status, bool recording, double phase, byte alpha)
+        private void RenderBorderFrame(Rectangle bounds, List<Rectangle> occ, string? appName, bool controllingComputer, bool recording, double phase, byte alpha)
         {
             if (_borderWin == null) return;
             using var bmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
@@ -484,56 +498,92 @@ namespace VisionCUA
                 g.SetClip(clipRegion, CombineMode.Replace);
 
                 // Multi-stage inward volumetric Google 4-color edge light (pouring strictly INSIDE the window!)
-                float cx = bounds.Width / 2f;
-                float cy = bounds.Height / 2f;
                 Color cTop = SampleGoogleRing(phase, recording);
                 Color cRight = SampleGoogleRing(phase + Math.PI * 0.5, recording);
                 Color cBottom = SampleGoogleRing(phase + Math.PI, recording);
                 Color cLeft = SampleGoogleRing(phase + Math.PI * 1.5, recording);
 
-                // Soft volumetric edge wash bands (4 concentric feathered inward layers)
                 DrawEdgeWash(g, bounds.Width, bounds.Height, 26f, 44, cTop, cRight, cBottom, cLeft);
                 DrawEdgeWash(g, bounds.Width, bounds.Height, 13f, 82, cTop, cRight, cBottom, cLeft);
                 DrawEdgeWash(g, bounds.Width, bounds.Height, 5f, 155, cTop, cRight, cBottom, cLeft);
 
-                // Crisp luminous inner rim filament
-                using var rimBrush = new LinearGradientBrush(
-                    new PointF(0, 0), new PointF(bounds.Width, bounds.Height), cTop, cBottom);
-                var cb = new ColorBlend
+                using var rimBrush = new LinearGradientBrush(new PointF(0, 0), new PointF(bounds.Width, bounds.Height), cTop, cBottom);
+                rimBrush.InterpolationColors = new ColorBlend
                 {
                     Colors = new[] { cTop, cRight, cBottom, cLeft },
                     Positions = new[] { 0f, 0.33f, 0.66f, 1f }
                 };
-                rimBrush.InterpolationColors = cb;
                 using var rimPen = new Pen(rimBrush, 2.2f);
                 using var innerPath = RoundedRectPath(new RectangleF(1.2f, 1.2f, bounds.Width - 2.4f, bounds.Height - 2.4f), 9.5f);
                 g.DrawPath(rimPen, innerPath);
 
-                // Frosted glass status pill tucked cleanly inside top-center below titlebar
-                string pillLabel = $"VisionCUA · {status}";
-                using var font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-                var textSize = g.MeasureString(pillLabel, font);
-                float pw = Math.Max(118f, textSize.Width + 32f);
-                float ph = 24f;
+                // Enlarged Dynamic-Island top banner pill ("AGY is using <App>" / "AGY is controlling computer")
+                string cleanApp = (appName ?? "").Trim();
+                bool fullCtrl = controllingComputer || cleanApp.Length == 0 || cleanApp.Equals("screen", StringComparison.OrdinalIgnoreCase);
+                string midText = fullCtrl ? (recording ? " is recording " : " is ") : (recording ? " is recording " : " is using ");
+                string endText = fullCtrl ? (recording ? "computer" : "controlling computer") : cleanApp;
+
+                using var boldFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+                using var medFont = new Font("Segoe UI", 10.5f, FontStyle.Regular);
+                var sf = StringFormat.GenericTypographic;
+                float w1 = g.MeasureString("AGY", boldFont, PointF.Empty, sf).Width;
+                float w2 = g.MeasureString(midText, medFont, PointF.Empty, sf).Width;
+                float w3 = g.MeasureString(endText, boldFont, PointF.Empty, sf).Width;
+                float textH = g.MeasureString("AGY", boldFont, PointF.Empty, sf).Height;
+
+                float ph = 34f;
+                float pw = Math.Max(150f, w1 + w2 + w3 + 48f);
                 float px = (bounds.Width - pw) / 2f;
-                float py = Math.Min(36f, Math.Max(8f, bounds.Height * 0.04f));
+                float py = bounds.Height > 120 ? 10f : 6f;
 
                 using var pillPath = RoundedRectPath(new RectangleF(px, py, pw, ph), ph / 2f);
-                using var pillBg = new SolidBrush(Color.FromArgb(228, 12, 15, 24));
+                using var pillBg = new SolidBrush(Color.FromArgb(236, 11, 14, 24));
                 g.FillPath(pillBg, pillPath);
-                using var pillBorder = new Pen(Color.FromArgb(145, cTop), 1.15f);
+                using var pillRim = new LinearGradientBrush(new PointF(px, py), new PointF(px + pw, py + ph), cTop, cBottom);
+                using var pillBorder = new Pen(pillRim, 1.45f);
                 g.DrawPath(pillBorder, pillPath);
 
-                // Glowing status dot
-                using var dotBrush = new SolidBrush(recording ? GoogleRed : cTop);
-                g.FillEllipse(dotBrush, px + 10f, py + (ph - 7.5f) / 2f, 7.5f, 7.5f);
-                using var txtBrush = new SolidBrush(Color.White);
-                g.DrawString(pillLabel, font, txtBrush, px + 22f, py + (ph - textSize.Height) / 2f + 0.5f);
+                if (recording)
+                {
+                    using var dotBrush = new SolidBrush(GoogleRed);
+                    g.FillEllipse(dotBrush, px + 14f, py + (ph - 10f) / 2f, 10f, 10f);
+                }
+                else
+                {
+                    DrawGeminiSparkle(g, px + 19f, py + ph / 2f, 6.2f);
+                }
+
+                float tx = px + 32f;
+                float ty = py + (ph - textH) / 2f;
+                using var whiteBrush = new SolidBrush(Color.White);
+                using var mutedBrush = new SolidBrush(Color.FromArgb(245, 184, 199, 226));
+                g.DrawString("AGY", boldFont, whiteBrush, tx, ty, sf);
+                g.DrawString(midText, medFont, mutedBrush, tx + w1, ty, sf);
+                g.DrawString(endText, boldFont, whiteBrush, tx + w1 + w2, ty, sf);
             }
 
             _borderWin.ShowNoActivate();
             NativeMethods.SetWindowPos(_borderWin.Handle, NativeMethods.HWND_TOPMOST, bounds.X, bounds.Y, bounds.Width, bounds.Height, NativeMethods.SWP_NOACTIVATE);
             _borderWin.PresentBitmap(bmp, bounds.X, bounds.Y, alpha);
+        }
+
+        private static void DrawGeminiSparkle(Graphics g, float cx, float cy, float sr)
+        {
+            float sc = sr * 0.15f;
+            using var star = new GraphicsPath();
+            star.StartFigure();
+            star.AddBezier(cx, cy - sr, cx + sc, cy - sc * 2.1f, cx + sc * 2.1f, cy - sc, cx + sr, cy);
+            star.AddBezier(cx + sr, cy, cx + sc * 2.1f, cy + sc, cx + sc, cy + sc * 2.1f, cx, cy + sr);
+            star.AddBezier(cx, cy + sr, cx - sc, cy + sc * 2.1f, cx - sc * 2.1f, cy + sc, cx - sr, cy);
+            star.AddBezier(cx - sr, cy, cx - sc * 2.1f, cy - sc, cx - sc, cy - sc * 2.1f, cx, cy - sr);
+            star.CloseFigure();
+            using var sGrad = new LinearGradientBrush(new PointF(cx - sr, cy - sr), new PointF(cx + sr, cy + sr), GoogleBlue, GoogleGreen);
+            sGrad.InterpolationColors = new ColorBlend
+            {
+                Colors = new[] { GoogleBlue, GoogleRed, GoogleYellow, GoogleGreen },
+                Positions = new[] { 0f, 0.4f, 0.72f, 1f }
+            };
+            g.FillPath(sGrad, star);
         }
 
         private static void DrawEdgeWash(Graphics g, int w, int h, float depth, int maxAlpha, Color top, Color right, Color bottom, Color left)
@@ -549,10 +599,10 @@ namespace VisionCUA
                 g.FillRectangle(bRight, w - depth, 0, depth, h);
         }
 
-        private void RenderCursorFrame(PointF tipScreen, double phase, byte alpha, List<ClickRipple> ripples, string? toastText, Color toastColor, long toastAge, long now)
+        private void RenderCursorFrame(PointF tipScreen, string status, bool recording, double phase, byte alpha, List<ClickRipple> ripples, string? toastText, Color toastColor, long toastAge, long now)
         {
             if (_cursorWin == null) return;
-            const int sz = 240;
+            const int sz = 500;
             float tip = sz / 2f;
 
             using var bmp = new Bitmap(sz, sz, PixelFormat.Format32bppPArgb);
@@ -641,50 +691,53 @@ namespace VisionCUA
                     g.DrawPath(innerPen, inner);
                 }
 
-                // 4. Compact frosted glass AGY pill with true vector 4-point Gemini sparkle
-                float px = tip + 14f, py = tip + 19f, pw = 46f, ph = 17f;
+                // 4. Enlarged readable glass status bubble right beside dart ("✦ AGY · clicking")
+                string cleanSt = (status ?? "").Trim();
+                if (cleanSt.Length > 28) cleanSt = cleanSt.Substring(0, 28);
+                using var bBold = new Font("Segoe UI", 9.0f, FontStyle.Bold);
+                using var bReg = new Font("Segoe UI", 9.0f, FontStyle.Regular);
+                var sf = StringFormat.GenericTypographic;
+                float aw = g.MeasureString("AGY", bBold, PointF.Empty, sf).Width;
+                float sepW = cleanSt.Length > 0 ? g.MeasureString(" · ", bReg, PointF.Empty, sf).Width : 0f;
+                float stW = cleanSt.Length > 0 ? g.MeasureString(cleanSt, bReg, PointF.Empty, sf).Width : 0f;
+                float thText = g.MeasureString("AGY", bBold, PointF.Empty, sf).Height;
+
+                float px = tip + 15f, py = tip + 19f, ph = 26f;
+                float pw = Math.Clamp(aw + sepW + stW + 38f, 64f, 230f);
                 using var pill = RoundedRectPath(new RectangleF(px, py, pw, ph), ph / 2f);
-                using (var pillBg = new SolidBrush(Color.FromArgb(238, 11, 14, 23)))
+                using (var pillBg = new SolidBrush(Color.FromArgb(240, 11, 14, 24)))
                     g.FillPath(pillBg, pill);
-                Color p1 = SampleGoogleRing(phase * 1.2, false);
-                Color p2 = SampleGoogleRing(phase * 1.2 + Math.PI, false);
+                Color p1 = SampleGoogleRing(phase * 1.2, recording);
+                Color p2 = SampleGoogleRing(phase * 1.2 + Math.PI, recording);
                 using (var pb = new LinearGradientBrush(new PointF(px, py), new PointF(px + pw, py + ph), p1, p2))
-                using (var pp = new Pen(pb, 1.15f))
+                using (var pp = new Pen(pb, 1.35f))
                     g.DrawPath(pp, pill);
 
-                // Vector 4-point Gemini sparkle
-                float scx = px + 10.5f, scy = py + ph / 2f, sr = 4.3f, sc = 0.65f;
-                using (var star = new GraphicsPath())
+                DrawGeminiSparkle(g, px + 13.5f, py + ph / 2f, 5.4f);
+
+                float bty = py + (ph - thText) / 2f;
+                using (var wBrush = new SolidBrush(Color.White))
+                using (var sepBrush = new SolidBrush(Color.FromArgb(220, 148, 166, 200)))
+                using (var sBrush = new SolidBrush(Color.FromArgb(250, 235, 242, 255)))
                 {
-                    star.StartFigure();
-                    star.AddBezier(scx, scy - sr, scx + sc, scy - sc * 2.1f, scx + sc * 2.1f, scy - sc, scx + sr, scy);
-                    star.AddBezier(scx + sr, scy, scx + sc * 2.1f, scy + sc, scx + sc, scy + sc * 2.1f, scx, scy + sr);
-                    star.AddBezier(scx, scy + sr, scx - sc, scy + sc * 2.1f, scx - sc * 2.1f, scy + sc, scx - sr, scy);
-                    star.AddBezier(scx - sr, scy, scx - sc * 2.1f, scy - sc, scx - sc, scy - sc * 2.1f, scx, scy - sr);
-                    star.CloseFigure();
-                    using var sGrad = new LinearGradientBrush(new PointF(scx - sr, scy - sr), new PointF(scx + sr, scy + sr), GoogleBlue, GoogleGreen);
-                    sGrad.InterpolationColors = new ColorBlend
+                    g.DrawString("AGY", bBold, wBrush, px + 24f, bty, sf);
+                    if (cleanSt.Length > 0)
                     {
-                        Colors = new[] { GoogleBlue, GoogleRed, GoogleYellow, GoogleGreen },
-                        Positions = new[] { 0f, 0.4f, 0.72f, 1f }
-                    };
-                    g.FillPath(sGrad, star);
+                        g.DrawString(" · ", bReg, sepBrush, px + 24f + aw, bty, sf);
+                        g.DrawString(cleanSt, bReg, sBrush, px + 24f + aw + sepW, bty, sf);
+                    }
                 }
 
-                using (var pFont = new Font("Segoe UI", 7.8f, FontStyle.Bold))
-                using (var pText = new SolidBrush(Color.White))
-                    g.DrawString("AGY", pFont, pText, px + 17f, py + 2.0f);
-
-                // 5. Optional action toast below pill
+                // 5. Optional action toast cleanly below enlarged status bubble
                 if (!string.IsNullOrEmpty(toastText) && toastAge >= 0 && toastAge < 1150)
                 {
                     float tAlpha = toastAge < 100 ? toastAge / 100f : (toastAge > 850 ? (1150 - toastAge) / 300f : 1f);
                     int ta = (int)Math.Clamp(tAlpha * 235, 0, 235);
-                    using var tFont = new Font("Consolas", 8.5f, FontStyle.Bold);
+                    using var tFont = new Font("Consolas", 8.8f, FontStyle.Bold);
                     var tsz = g.MeasureString(toastText, tFont);
                     float tw = Math.Max(54f, tsz.Width + 16f);
-                    float th = 22f;
-                    float tx = tip + 14f, ty = tip + 42f;
+                    float th = 23f;
+                    float tx = tip + 15f, ty = tip + 50f;
                     using var tPath = RoundedRectPath(new RectangleF(tx, ty, tw, th), 8f);
                     using var tBg = new SolidBrush(Color.FromArgb(ta, 12, 15, 24));
                     using var tBorder = new Pen(Color.FromArgb(ta, toastColor), 1.0f);

@@ -203,39 +203,41 @@ struct VisionCUAMain {
             label = "Screen"
         }
 
+        let isFullControl = (targetWindowID == nil)
         print("Running Inner Google Light HUD Demo on '\(label)' wid=\(targetWindowID ?? 0) bounds=\(targetBounds)")
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "background active", recording: false, targetWindowID: targetWindowID)
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "thinking…", appName: label, controllingComputer: isFullControl, recording: false, targetWindowID: targetWindowID)
+        OverlayHUD.shared.ensureCursorVisible(in: targetBounds)
+        try? await Task.sleep(nanoseconds: 650_000_000)
 
         let p1 = CGPoint(x: targetBounds.minX + targetBounds.width * 0.25, y: targetBounds.minY + targetBounds.height * 0.35)
         let p2 = CGPoint(x: targetBounds.minX + targetBounds.width * 0.72, y: targetBounds.minY + targetBounds.height * 0.42)
         let p3 = CGPoint(x: targetBounds.minX + targetBounds.width * 0.50, y: targetBounds.minY + targetBounds.height * 0.68)
 
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "1/4 · clicking", recording: false, targetWindowID: targetWindowID)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "1/4 · clicking", appName: label, controllingComputer: isFullControl, recording: false, targetWindowID: targetWindowID)
         OverlayHUD.shared.glideCursor(to: p1, duration: 0.28)
         try? await Task.sleep(nanoseconds: 340_000_000)
         OverlayHUD.shared.pulseClick(at: p1, button: "left", count: 1)
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        try? await Task.sleep(nanoseconds: 700_000_000)
 
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "2/4 · dragging", recording: false, targetWindowID: targetWindowID)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "2/4 · scrolling", appName: label, controllingComputer: isFullControl, recording: false, targetWindowID: targetWindowID)
         OverlayHUD.shared.glideCursor(to: p2, duration: 0.34)
         try? await Task.sleep(nanoseconds: 380_000_000)
         OverlayHUD.shared.pulseClick(at: p2, button: "middle", count: 1)
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        try? await Task.sleep(nanoseconds: 700_000_000)
 
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "3/4 · typing", recording: false, targetWindowID: targetWindowID)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "3/4 · typing", appName: label, controllingComputer: true, recording: false, targetWindowID: targetWindowID)
         OverlayHUD.shared.glideCursor(to: p3, duration: 0.26)
         try? await Task.sleep(nanoseconds: 320_000_000)
-        OverlayHUD.shared.showActionToast(at: p3, text: "⌨ VisionCUA v2", style: "type")
-        try? await Task.sleep(nanoseconds: 900_000_000)
+        OverlayHUD.shared.showActionToast(at: p3, text: "⌨ VisionCUA v2.5", style: "type")
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
 
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "4/4 · recording ●", recording: true, targetWindowID: targetWindowID)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "4/4 · recording ●", appName: label, controllingComputer: isFullControl, recording: true, targetWindowID: targetWindowID)
         OverlayHUD.shared.showActionToast(at: p3, text: "⌘ cmd+k", style: "key")
-        try? await Task.sleep(nanoseconds: 950_000_000)
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
 
-        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "done ✓", recording: false, targetWindowID: targetWindowID)
-        OverlayHUD.shared.scheduleFadeOut(after: 0.6)
-        try? await Task.sleep(nanoseconds: 1_100_000_000)
+        OverlayHUD.shared.showWindowGlow(quartzBounds: targetBounds, status: "done ✓", appName: label, controllingComputer: isFullControl, recording: false, targetWindowID: targetWindowID)
+        OverlayHUD.shared.scheduleFadeOut(after: 0.7)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
         print("HUD Demo complete!")
     }
 }

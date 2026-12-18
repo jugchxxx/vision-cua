@@ -29,7 +29,7 @@ namespace VisionCUA
                     var wins = WindowManager.Shared.ListWindows();
                     var report = new JsonObject
                     {
-                        ["version"] = "0.2.4",
+                        ["version"] = "0.2.5",
                         ["platform"] = "windows",
                         ["primary_display"] = new JsonArray(screen.Width, screen.Height),
                         ["window_count"] = wins.Count,
@@ -91,38 +91,39 @@ namespace VisionCUA
                 label = "Screen";
             }
 
+            bool fullCtrl = targetHwnd == IntPtr.Zero;
             Console.WriteLine($"Running Inner Google Light HUD Demo on '{label}' bounds={targetBounds}");
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "background active", false, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "thinking…", label, fullCtrl, false, targetHwnd);
             OverlayHUD.Shared.EnsureCursorVisible(targetBounds);
-            await Task.Delay(450);
+            await Task.Delay(550);
 
             var p1 = new Point(targetBounds.X + (int)(targetBounds.Width * 0.25), targetBounds.Y + (int)(targetBounds.Height * 0.35));
             var p2 = new Point(targetBounds.X + (int)(targetBounds.Width * 0.72), targetBounds.Y + (int)(targetBounds.Height * 0.42));
             var p3 = new Point(targetBounds.X + (int)(targetBounds.Width * 0.50), targetBounds.Y + (int)(targetBounds.Height * 0.68));
 
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "1/4 · clicking", false, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "1/4 · clicking", label, fullCtrl, false, targetHwnd);
             OverlayHUD.Shared.GlideCursor(p1, 260);
             await Task.Delay(320);
             OverlayHUD.Shared.PulseClick(p1, "left", 1);
-            await Task.Delay(550);
+            await Task.Delay(650);
 
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "2/4 · orbiting", false, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "2/4 · scrolling", label, fullCtrl, false, targetHwnd);
             OverlayHUD.Shared.GlideCursor(p2, 320);
             await Task.Delay(380);
             OverlayHUD.Shared.PulseClick(p2, "middle", 1);
-            await Task.Delay(550);
+            await Task.Delay(650);
 
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "3/4 · typing", false, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "3/4 · typing", label, true, false, targetHwnd);
             OverlayHUD.Shared.GlideCursor(p3, 240);
             await Task.Delay(300);
-            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA Windows", "type");
-            await Task.Delay(850);
+            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA v2.5", "type");
+            await Task.Delay(950);
 
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "4/4 · recording ●", true, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "4/4 · recording ●", label, fullCtrl, true, targetHwnd);
             OverlayHUD.Shared.ShowActionToast(p3, "⌘ ctrl+k", "key");
-            await Task.Delay(900);
+            await Task.Delay(950);
 
-            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "done ✓", false, targetHwnd);
+            OverlayHUD.Shared.ShowWindowGlow(targetBounds, "done ✓", label, fullCtrl, false, targetHwnd);
             OverlayHUD.Shared.ScheduleFadeOut(0.6);
             await Task.Delay(1100);
             Console.WriteLine("HUD Demo complete!");
