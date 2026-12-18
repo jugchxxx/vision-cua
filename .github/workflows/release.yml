@@ -1,0 +1,67 @@
+name: Build & Release VisionCUA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS release binary (arm64)
+        working-directory: macos
+        run: |
+          swift build -c release
+          cp .build/release/vision-cua vision-cua-macos-arm64
+          chmod +x vision-cua-macos-arm64
+          ./vision-cua-macos-arm64 doctor || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vision-cua-macos-arm64
+          path: macos/vision-cua-macos-arm64
+
+  build-windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        rid: [ win-x64, win-arm64 ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Publish standalone Windows executable (${{ matrix.rid }})
+        working-directory: windows
+        shell: pwsh
+        run: |
+          dotnet publish -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -o dist
+          Rename-Item dist/vision-cua.exe "vision-cua-${{ matrix.rid }}.exe"
+          if ("${{ matrix.rid }}" -eq "win-x64") {
+            & "./dist/vision-cua-${{ matrix.rid }}.exe" doctor
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vision-cua-${{ matrix.rid }}
+          path: windows/dist/vision-cua-${{ matrix.rid }}.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ build-macos, build-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

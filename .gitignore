@@ -1,0 +1,19 @@
+# macOS / SwiftPM
+.build/
+macos/.build/
+macos/.swiftpm/
+*.xcodeproj
+*.xcworkspace
+
+# Windows / .NET
+windows/bin/
+windows/obj/
+*.user
+*.suo
+*.vs/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+*.swp
+*.log

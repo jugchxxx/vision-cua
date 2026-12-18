@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "vision-cua": {
+      "command": "__BIN_PATH__",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

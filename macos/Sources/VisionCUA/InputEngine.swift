@@ -1,0 +1,934 @@
+import Foundation
+import CoreGraphics
+import ApplicationServices
+import AppKit
+import Carbon
+
+// MARK: - Global Double-Esc Kill-Switch
+
+final class KillSwitch {
+    static let shared = KillSwitch()
+
+    private let lock = NSLock()
+    private var started = false
+    private var aborted = false
+    private var lastEscTime: CFAbsoluteTime = 0
+
+    private init() {}
+
+    func ensureStarted() {
+        guard AXIsProcessTrusted() else { return }
+        lock.lock()
+        if started {
+            lock.unlock()
+            return
+        }
+        started = true
+        lock.unlock()
+
+        Thread.detachNewThread {
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            let callback: CGEventTapCallBack = { _, type, event, _ in
+                if type == .keyDown {
+                    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                    if keyCode == 53 { // Escape
+                        KillSwitch.shared.recordEscPress()
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: nil
+            ) else {
+                return
+            }
+            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            CFRunLoopRun()
+        }
+    }
+
+    private func recordEscPress() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if (now - lastEscTime) < 0.45 {
+            aborted = true
+        }
+        lastEscTime = now
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        aborted = false
+        lock.unlock()
+    }
+
+    func isAborted() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return aborted
+    }
+}
+
+// MARK: - Input Engine (Background AX + Verified NSEvent/SkyLight PID + Foreground CGEvent)
+
+struct StepOutcome {
+    let op: String
+    let ok: Bool
+    let backend: String
+    let detail: String?
+
+    func toJSON() -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "op": .string(op),
+            "ok": .bool(ok),
+            "backend": .string(backend)
+        ]
+        if let d = detail, !d.isEmpty {
+            obj["detail"] = .string(d)
+        }
+        return .object(obj)
+    }
+}
+
+final class InputEngine {
+    static let shared = InputEngine()
+
+    private var eventNumberCounter: Int = 2000
+    private let counterLock = NSLock()
+
+    private init() {}
+
+    private func nextEventNumber() -> Int {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        eventNumberCounter += 1
+        return eventNumberCounter
+    }
+
+    func currentCursorLocation() -> CGPoint? {
+        return CGEvent(source: nil)?.location
+    }
+
+    func restoreCursor(to point: CGPoint) {
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    /// Captures current frontmost (pid, wid) so background batches can temporarily route key-window events
+    /// without raising any window, then restore key focus right back to the user's app.
+    func captureFrontmostProcess() -> (pid: pid_t, windowID: CGWindowID)? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let pid = front.processIdentifier
+        let raw = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+        let wid = (raw.first {
+            (($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0) == pid
+                && (($0[kCGWindowLayer as String] as? Int) ?? 0) == 0
+        }?[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+        return (pid, wid)
+    }
+
+    private static func parseModifierFlags(_ modifiers: [String]) -> (cg: CGEventFlags, ns: NSEvent.ModifierFlags) {
+        var cg: CGEventFlags = []
+        var ns: NSEvent.ModifierFlags = []
+        for m in modifiers.map({ $0.lowercased() }) {
+            switch m {
+            case "cmd", "command", "meta", "super":
+                cg.insert(.maskCommand); ns.insert(.command)
+            case "shift":
+                cg.insert(.maskShift); ns.insert(.shift)
+            case "alt", "opt", "option":
+                cg.insert(.maskAlternate); ns.insert(.option)
+            case "ctrl", "control":
+                cg.insert(.maskControl); ns.insert(.control)
+            case "fn":
+                cg.insert(.maskSecondaryFn); ns.insert(.function)
+            default:
+                break
+            }
+        }
+        return (cg, ns)
+    }
+
+    /// Converts a Quartz global top-left point inside `windowBounds` to the exact `NSEvent` location
+    /// that serializes exact window-local top-left `(x - bounds.minX, y - bounds.minY)` into `CGEvent` tag `0x39`.
+    /// Verified pixel-exact on macOS 27.2.1 across multi-monitor & Blender/Cocoa/Metal windows!
+    private static func toNSEventWindowLocation(globalPoint: CGPoint, windowBounds: CGRect?) -> NSPoint {
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        if let b = windowBounds {
+            let localX = globalPoint.x - b.minX
+            let localY = globalPoint.y - b.minY
+            return NSPoint(x: localX, y: primaryH - localY)
+        }
+        return NSPoint(x: globalPoint.x, y: primaryH - globalPoint.y)
+    }
+
+    /// Posts a window-bound `flagsChanged` event to sync/clear any stale modifier state (e.g. Cmd left stuck
+    /// in Blender/GHOST/SDL apps when the user Cmd+Tabbed away) before delivering background mouse or key events.
+    func postWindowBoundFlagsChanged(flags: CGEventFlags, pid: pid_t, windowID: CGWindowID, ownerCid: Int32) {
+        guard let fc = CGEvent(source: nil) else { return }
+        fc.type = .flagsChanged
+        fc.flags = flags
+        fc.timestamp = SkyLightBridge.nowNanoseconds()
+        if let f51 = CGEventField(rawValue: 51) { fc.setIntegerValueField(f51, value: Int64(windowID)) }
+        if ownerCid != 0, let f52 = CGEventField(rawValue: 52) { fc.setIntegerValueField(f52, value: Int64(ownerCid)) }
+        if let f91 = CGEventField(rawValue: 91) { fc.setIntegerValueField(f91, value: Int64(windowID)) }
+        if let f92 = CGEventField(rawValue: 92) { fc.setIntegerValueField(f92, value: Int64(windowID)) }
+        fc.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        fc.postToPid(pid)
+    }
+
+    /// Posts an NSEvent-backed mouse CGEvent directly to `pid` with windowID (51/91/92) and ownerCid (52) stamped.
+    private func postWindowBoundMouse(
+        type: NSEvent.EventType,
+        globalPoint: CGPoint,
+        windowBounds: CGRect?,
+        pid: pid_t,
+        windowID: CGWindowID,
+        ownerCid: Int32,
+        buttonNumber: Int64 = 0,
+        clickCount: Int = 1,
+        eventNumber: Int,
+        pressure: Float = 1.0,
+        modifiers: NSEvent.ModifierFlags = [],
+        dx: Int64 = 0,
+        dy: Int64 = 0
+    ) -> Bool {
+        let nsLoc = Self.toNSEventWindowLocation(globalPoint: globalPoint, windowBounds: windowBounds)
+        guard let cg = NSEvent.mouseEvent(
+            with: type,
+            location: nsLoc,
+            modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: Int(windowID),
+            context: nil,
+            eventNumber: eventNumber,
+            clickCount: clickCount,
+            pressure: pressure
+        )?.cgEvent else {
+            return false
+        }
+        if buttonNumber != 0 {
+            cg.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+        }
+        if dx != 0 { cg.setIntegerValueField(.mouseEventDeltaX, value: dx) }
+        if dy != 0 { cg.setIntegerValueField(.mouseEventDeltaY, value: dy) }
+        if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
+            cg.setIntegerValueField(f52, value: Int64(ownerCid))
+        }
+        if let f91 = CGEventField(rawValue: 91) { cg.setIntegerValueField(f91, value: Int64(windowID)) }
+        if let f92 = CGEventField(rawValue: 92) { cg.setIntegerValueField(f92, value: Int64(windowID)) }
+        cg.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        cg.postToPid(pid)
+        return true
+    }
+
+    // MARK: - Click
+
+    func click(
+        at point: CGPoint,
+        button: String = "left",
+        count: Int = 1,
+        modifiers: [String] = [],
+        background: Bool,
+        pid: pid_t?,
+        windowID: CGWindowID?,
+        windowBounds: CGRect?,
+        method: String = "auto",
+        focusHint: Bool = true
+    ) -> StepOutcome {
+        let btn = button.lowercased()
+        let clickCount = max(1, min(count, 3))
+
+        if background, let pid = pid {
+            // Tier 1: Semantic AX press at (x, y) — 100% invisible for native Cocoa controls (no key-window switch needed!)
+            if btn == "left" && clickCount == 1 && modifiers.isEmpty && method != "event" && AXIsProcessTrusted() {
+                if let axRes = tryBackgroundAXClick(pid: pid, point: point, windowBounds: windowBounds) {
+                    return axRes
+                }
+                if method == "ax" {
+                    return StepOutcome(op: "click", ok: false, backend: "ax_miss", detail: "No pressable AX element at coordinate")
+                }
+            }
+
+            // Tier 2: Verified NSEvent(H - localY, windowNumber) + field 52 (ownerCid) + postToPid
+            if let wid = windowID, wid != 0 {
+                let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
+                if focusHint {
+                    _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
+                    usleep(14_000)
+                }
+                let (cgMods, nsMods) = Self.parseModifierFlags(modifiers)
+                postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+                usleep(4_000)
+                let (downType, upType, btnNum): (NSEvent.EventType, NSEvent.EventType, Int64)
+                switch btn {
+                case "right": (downType, upType, btnNum) = (.rightMouseDown, .rightMouseUp, 1)
+                case "middle": (downType, upType, btnNum) = (.otherMouseDown, .otherMouseUp, 2)
+                default: (downType, upType, btnNum) = (.leftMouseDown, .leftMouseUp, 0)
+                }
+
+                let moveNum = nextEventNumber()
+                _ = postWindowBoundMouse(
+                    type: .mouseMoved, globalPoint: point, windowBounds: windowBounds,
+                    pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                    clickCount: 0, eventNumber: moveNum, pressure: 0, modifiers: nsMods
+                )
+                usleep(16_000)
+
+                for cIdx in 1...clickCount {
+                    let evNum = nextEventNumber()
+                    _ = postWindowBoundMouse(
+                        type: downType, globalPoint: point, windowBounds: windowBounds,
+                        pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                        clickCount: cIdx, eventNumber: evNum, pressure: 1.0, modifiers: nsMods
+                    )
+                    usleep(26_000)
+                    _ = postWindowBoundMouse(
+                        type: upType, globalPoint: point, windowBounds: windowBounds,
+                        pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                        clickCount: cIdx, eventNumber: evNum, pressure: 0.0, modifiers: nsMods
+                    )
+                    if cIdx < clickCount { usleep(32_000) }
+                }
+                if !cgMods.isEmpty {
+                    usleep(8_000)
+                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                }
+                return StepOutcome(op: "click", ok: true, backend: "nsevent_pid", detail: "\(btn)x\(clickCount) @(\(Int(point.x)),\(Int(point.y)))")
+            }
+        }
+
+        // Foreground global HID click
+        return postForegroundMouseClick(at: point, button: btn, count: clickCount, modifiers: modifiers)
+    }
+
+    private func tryBackgroundAXClick(pid: pid_t, point: CGPoint, windowBounds: CGRect?) -> StepOutcome? {
+        let appAX = AXUIElementCreateApplication(pid)
+        var rawHit: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(appAX, Float(point.x), Float(point.y), &rawHit)
+        guard err == .success, let hitElem = rawHit else {
+            return nil
+        }
+
+        // Skip containers and non-button text/media nodes so static text & photo bubbles never falsely swallow clicks
+        let skipContainerRoles: Set<String> = [
+            "AXWindow", "AXApplication", "AXScrollArea", "AXGroup", "AXSplitGroup", "AXWebArea", "AXLayoutArea",
+            "AXStaticText", "AXImage", "AXHeading", "AXTable", "AXOutline", "AXRow", "AXCell", "AXColumn", "AXList"
+        ]
+        let textInputRoles: Set<String> = [
+            "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
+        ]
+
+        var current: AXUIElement? = hitElem
+        for _ in 0..<5 {
+            guard let el = current else { break }
+            let role = WindowManager.shared.axString(el, kAXRoleAttribute) ?? ""
+            let title = WindowManager.shared.axString(el, kAXTitleAttribute)
+                ?? WindowManager.shared.axString(el, kAXDescriptionAttribute)
+                ?? ""
+
+            if textInputRoles.contains(role) {
+                let setRes = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if setRes == .success {
+                    return StepOutcome(op: "click", ok: true, backend: "ax_focus", detail: "\(role) \(title)".trimmingCharacters(in: .whitespaces))
+                }
+            }
+
+            var tooBig = false
+            if let wb = windowBounds, let ef = WindowManager.shared.axFrame(el) {
+                let winArea = max(wb.width * wb.height, 1.0)
+                if (ef.width * ef.height) / winArea > 0.65 && skipContainerRoles.contains(role) {
+                    tooBig = true
+                }
+            }
+
+            if !tooBig && !skipContainerRoles.contains(role) {
+                var actionsRef: CFArray?
+                if AXUIElementCopyActionNames(el, &actionsRef) == .success,
+                   let actions = actionsRef as? [String] {
+                    let preferred = [kAXPressAction as String, kAXConfirmAction as String, kAXPickAction as String]
+                    if let action = preferred.first(where: { actions.contains($0) }) {
+                        let perf = AXUIElementPerformAction(el, action as CFString)
+                        if perf == .success {
+                            return StepOutcome(
+                                op: "click",
+                                ok: true,
+                                backend: "ax_press",
+                                detail: "\(role) \(title)".trimmingCharacters(in: .whitespaces)
+                            )
+                        }
+                    }
+                }
+            }
+
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+               let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() {
+                current = (p as! AXUIElement)
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
+    private func postForegroundMouseClick(at point: CGPoint, button: String, count: Int, modifiers: [String]) -> StepOutcome {
+        let (downType, upType, cgBtn): (CGEventType, CGEventType, CGMouseButton)
+        switch button {
+        case "right": (downType, upType, cgBtn) = (.rightMouseDown, .rightMouseUp, .right)
+        case "middle": (downType, upType, cgBtn) = (.otherMouseDown, .otherMouseUp, .center)
+        default: (downType, upType, cgBtn) = (.leftMouseDown, .leftMouseUp, .left)
+        }
+        let (cgMods, _) = Self.parseModifierFlags(modifiers)
+        let src = CGEventSource(stateID: .hidSystemState)
+
+        if let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: cgBtn) {
+            moveEv.timestamp = SkyLightBridge.nowNanoseconds()
+            moveEv.post(tap: .cghidEventTap)
+            usleep(12_000)
+        }
+
+        for clickIdx in 1...count {
+            guard let downEv = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgBtn),
+                  let upEv = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn) else {
+                return StepOutcome(op: "click", ok: false, backend: "hid_global", detail: "Failed to construct CGEvent")
+            }
+            let evNum = Int64(nextEventNumber())
+            downEv.flags = cgMods; upEv.flags = cgMods
+            downEv.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            upEv.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            downEv.setIntegerValueField(.mouseEventNumber, value: evNum)
+            upEv.setIntegerValueField(.mouseEventNumber, value: evNum)
+            if button == "middle" {
+                downEv.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+                upEv.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+            }
+            downEv.timestamp = SkyLightBridge.nowNanoseconds()
+            downEv.post(tap: .cghidEventTap)
+            usleep(28_000)
+            upEv.timestamp = SkyLightBridge.nowNanoseconds()
+            upEv.post(tap: .cghidEventTap)
+            if clickIdx < count { usleep(45_000) }
+        }
+        return StepOutcome(op: "click", ok: true, backend: "hid_global", detail: "\(button)x\(count) @(\(Int(point.x)),\(Int(point.y)))")
+    }
+
+    // MARK: - Move, Drag (Left / Middle / Right + Modifiers!), Scroll
+
+    func move(at point: CGPoint, background: Bool, pid: pid_t?, windowID: CGWindowID?, windowBounds: CGRect?) -> StepOutcome {
+        if background, let pid = pid, let wid = windowID, wid != 0 {
+            let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
+            let ok = postWindowBoundMouse(
+                type: .mouseMoved, globalPoint: point, windowBounds: windowBounds,
+                pid: pid, windowID: wid, ownerCid: ownerCid, clickCount: 0,
+                eventNumber: nextEventNumber(), pressure: 0
+            )
+            return StepOutcome(op: "move", ok: ok, backend: "nsevent_pid", detail: nil)
+        }
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+            return StepOutcome(op: "move", ok: false, backend: "error", detail: "Failed to create move event")
+        }
+        ev.timestamp = SkyLightBridge.nowNanoseconds()
+        ev.post(tap: .cghidEventTap)
+        return StepOutcome(op: "move", ok: true, backend: "hid_global", detail: nil)
+    }
+
+    func drag(
+        from: CGPoint,
+        to: CGPoint,
+        button: String = "left",
+        modifiers: [String] = [],
+        durationMs: Int = 360,
+        background: Bool,
+        pid: pid_t?,
+        windowID: CGWindowID?,
+        windowBounds: CGRect?,
+        focusHint: Bool = true,
+        onStepPoint: ((CGPoint) -> Void)? = nil
+    ) -> StepOutcome {
+        let btn = button.lowercased()
+        let steps = max(10, min(32, durationMs / 18))
+        let stepSleepUs = UInt32(max(10_000, (durationMs * 1000) / steps))
+        let (cgMods, nsMods) = Self.parseModifierFlags(modifiers)
+
+        if background, let pid = pid, let wid = windowID, wid != 0 {
+            let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
+            let cursorBeforeDrag = currentCursorLocation()
+            if focusHint {
+                _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
+                usleep(22_000)
+            }
+            postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+            usleep(6_000)
+
+            let (downType, dragType, upType, btnNum): (NSEvent.EventType, NSEvent.EventType, NSEvent.EventType, Int64)
+            switch btn {
+            case "right": (downType, dragType, upType, btnNum) = (.rightMouseDown, .rightMouseDragged, .rightMouseUp, 1)
+            case "middle": (downType, dragType, upType, btnNum) = (.otherMouseDown, .otherMouseDragged, .otherMouseUp, 2)
+            default: (downType, dragType, upType, btnNum) = (.leftMouseDown, .leftMouseDragged, .leftMouseUp, 0)
+            }
+
+            let evNum = nextEventNumber()
+            onStepPoint?(from)
+            _ = postWindowBoundMouse(
+                type: .mouseMoved, globalPoint: from, windowBounds: windowBounds,
+                pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                clickCount: 0, eventNumber: nextEventNumber(), pressure: 0, modifiers: nsMods
+            )
+            usleep(30_000)
+            _ = postWindowBoundMouse(
+                type: downType, globalPoint: from, windowBounds: windowBounds,
+                pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                clickCount: 1, eventNumber: evNum, pressure: 1.0, modifiers: nsMods
+            )
+            usleep(28_000)
+
+            var prev = from
+            for i in 1...steps {
+                if KillSwitch.shared.isAborted() { break }
+                let t = CGFloat(i) / CGFloat(steps)
+                let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+                let dx = Int64((pt.x - prev.x).rounded())
+                let dy = Int64((pt.y - prev.y).rounded())
+                onStepPoint?(pt)
+                _ = postWindowBoundMouse(
+                    type: dragType, globalPoint: pt, windowBounds: windowBounds,
+                    pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                    clickCount: 1, eventNumber: evNum, pressure: 1.0, modifiers: nsMods,
+                    dx: dx, dy: dy
+                )
+                prev = pt
+                usleep(stepSleepUs)
+            }
+
+            _ = postWindowBoundMouse(
+                type: upType, globalPoint: to, windowBounds: windowBounds,
+                pid: pid, windowID: wid, ownerCid: ownerCid, buttonNumber: btnNum,
+                clickCount: 1, eventNumber: evNum, pressure: 0.0, modifiers: nsMods
+            )
+            if !cgMods.isEmpty {
+                usleep(8_000)
+                postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+            }
+            // Guard against apps with Continuous Grab (like Blender 3D orbit) warping the hardware cursor from another display
+            if let before = cursorBeforeDrag, let wb = windowBounds, !wb.contains(before),
+               let after = currentCursorLocation(), wb.contains(after),
+               abs(after.x - before.x) <= 2.0, abs(after.y - before.y) > 80.0 {
+                restoreCursor(to: before)
+            }
+            return StepOutcome(op: "drag", ok: true, backend: "nsevent_pid", detail: "\(btn) \(steps)steps")
+        }
+
+        // Foreground drag
+        let src = CGEventSource(stateID: .hidSystemState)
+        let (downType, dragType, upType, cgBtn, btnNum): (CGEventType, CGEventType, CGEventType, CGMouseButton, Int64)
+        switch btn {
+        case "right": (downType, dragType, upType, cgBtn, btnNum) = (.rightMouseDown, .rightMouseDragged, .rightMouseUp, .right, 1)
+        case "middle": (downType, dragType, upType, cgBtn, btnNum) = (.otherMouseDown, .otherMouseDragged, .otherMouseUp, .center, 2)
+        default: (downType, dragType, upType, cgBtn, btnNum) = (.leftMouseDown, .leftMouseDragged, .leftMouseUp, .left, 0)
+        }
+        let evNum = Int64(nextEventNumber())
+
+        if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: from, mouseButton: cgBtn) {
+            down.flags = cgMods
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.setIntegerValueField(.mouseEventNumber, value: evNum)
+            if btnNum != 0 { down.setIntegerValueField(.mouseEventButtonNumber, value: btnNum) }
+            down.timestamp = SkyLightBridge.nowNanoseconds()
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(30_000)
+
+        var prev = from
+        for i in 1...steps {
+            if KillSwitch.shared.isAborted() { break }
+            let t = CGFloat(i) / CGFloat(steps)
+            let pt = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            onStepPoint?(pt)
+            if let dragEv = CGEvent(mouseEventSource: src, mouseType: dragType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                dragEv.flags = cgMods
+                dragEv.setIntegerValueField(.mouseEventNumber, value: evNum)
+                dragEv.setIntegerValueField(.mouseEventDeltaX, value: Int64((pt.x - prev.x).rounded()))
+                dragEv.setIntegerValueField(.mouseEventDeltaY, value: Int64((pt.y - prev.y).rounded()))
+                if btnNum != 0 { dragEv.setIntegerValueField(.mouseEventButtonNumber, value: btnNum) }
+                dragEv.timestamp = SkyLightBridge.nowNanoseconds()
+                dragEv.post(tap: .cghidEventTap)
+            }
+            prev = pt
+            usleep(stepSleepUs)
+        }
+
+        if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: to, mouseButton: cgBtn) {
+            up.flags = cgMods
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.setIntegerValueField(.mouseEventNumber, value: evNum)
+            if btnNum != 0 { up.setIntegerValueField(.mouseEventButtonNumber, value: btnNum) }
+            up.timestamp = SkyLightBridge.nowNanoseconds()
+            up.post(tap: .cghidEventTap)
+        }
+        return StepOutcome(op: "drag", ok: true, backend: "hid_global", detail: "\(btn) \(steps)steps")
+    }
+
+    func scroll(at point: CGPoint, dx: Int, dy: Int, modifiers: [String] = [], background: Bool, pid: pid_t?, windowID: CGWindowID?, windowBounds: CGRect?) -> StepOutcome {
+        let (cgMods, nsMods) = Self.parseModifierFlags(modifiers)
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else {
+            return StepOutcome(op: "scroll", ok: false, backend: "error", detail: "Failed to create scroll event")
+        }
+        ev.location = point
+        ev.flags = cgMods
+
+        if background, let pid = pid {
+            if let wid = windowID, wid != 0 {
+                let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
+                if !cgMods.isEmpty {
+                    _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
+                    usleep(18_000)
+                }
+                postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+                usleep(5_000)
+                _ = postWindowBoundMouse(
+                    type: .mouseMoved, globalPoint: point, windowBounds: windowBounds,
+                    pid: pid, windowID: wid, ownerCid: ownerCid, clickCount: 0,
+                    eventNumber: nextEventNumber(), pressure: 0, modifiers: nsMods
+                )
+                usleep(18_000)
+                SkyLightBridge.stampBackgroundEvent(ev, pid: pid, windowID: wid, ownerCid: ownerCid)
+                let res = SkyLightBridge.shared.postToPid(pid, event: ev)
+                if !cgMods.isEmpty {
+                    usleep(8_000)
+                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                }
+                return StepOutcome(op: "scroll", ok: true, backend: res.backend, detail: "dx=\(dx),dy=\(dy)")
+            } else {
+                SkyLightBridge.stampBackgroundEvent(ev, pid: pid, windowID: windowID)
+                let res = SkyLightBridge.shared.postToPid(pid, event: ev)
+                return StepOutcome(op: "scroll", ok: true, backend: res.backend, detail: "dx=\(dx),dy=\(dy)")
+            }
+        } else {
+            if let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+                moveEv.timestamp = SkyLightBridge.nowNanoseconds()
+                moveEv.post(tap: .cghidEventTap)
+                usleep(10_000)
+            }
+            ev.timestamp = SkyLightBridge.nowNanoseconds()
+            ev.post(tap: .cghidEventTap)
+            return StepOutcome(op: "scroll", ok: true, backend: "hid_global", detail: "dx=\(dx),dy=\(dy)")
+        }
+    }
+
+    // MARK: - Type & Paste (Unicode Cyrillic/Emoji Safe!)
+
+    func typeText(
+        _ text: String,
+        replace: Bool,
+        background: Bool,
+        pid: pid_t?,
+        windowID: CGWindowID?,
+        windowBounds: CGRect?,
+        lastPoint: CGPoint?,
+        method: String = "auto"
+    ) -> StepOutcome {
+        if background, let pid = pid, method != "event", AXIsProcessTrusted() {
+            if let axOutcome = tryBackgroundAXType(pid: pid, text: text, replace: replace, lastPoint: lastPoint) {
+                return axOutcome
+            }
+        }
+
+        let src = CGEventSource(stateID: .hidSystemState)
+        var backendUsed = background ? "skylight_pid" : "hid_global"
+        let ownerCid = (windowID ?? 0) != 0 ? SkyLightBridge.shared.windowOwnerConnectionID(for: windowID!) : 0
+
+        if background, let pid = pid, let wid = windowID, wid != 0 {
+            _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
+            usleep(20_000)
+            postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+            usleep(6_000)
+        }
+
+        func sendKeyEvent(_ ev: CGEvent) {
+            if background, let pid = pid {
+                SkyLightBridge.stampBackgroundEvent(ev, pid: pid, windowID: windowID, ownerCid: ownerCid)
+                backendUsed = SkyLightBridge.shared.postToPid(pid, event: ev).backend
+            } else {
+                ev.timestamp = SkyLightBridge.nowNanoseconds()
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+
+        if replace {
+            _ = pressKey(spec: "cmd+a", modifiers: [], background: background, pid: pid, windowID: windowID, windowBounds: windowBounds, lastPoint: lastPoint)
+            usleep(20_000)
+        }
+
+        let pt = lastPoint ?? windowBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero
+        let nsLoc = Self.toNSEventWindowLocation(globalPoint: pt, windowBounds: windowBounds)
+
+        for ch in text {
+            if KillSwitch.shared.isAborted() { break }
+            if ch == "\n" {
+                _ = pressKey(spec: "Return", modifiers: [], background: background, pid: pid, windowID: windowID, windowBounds: windowBounds, lastPoint: lastPoint)
+                usleep(12_000)
+                continue
+            }
+            if ch == "\t" {
+                _ = pressKey(spec: "Tab", modifiers: [], background: background, pid: pid, windowID: windowID, windowBounds: windowBounds, lastPoint: lastPoint)
+                usleep(12_000)
+                continue
+            }
+
+            // For ASCII characters in background windows, prefer NSEvent.keyEvent with true hardware keyCode
+            // so Metal/SDL/Blender/Qt/Electron text fields all accept input cleanly.
+            if background, let pid = pid, let wid = windowID, wid != 0,
+               let mapped = Self.asciiKeyCodeAndShift(for: ch) {
+                let nsFlags: NSEvent.ModifierFlags = mapped.shift ? [.shift] : []
+                let s = String(ch)
+                let unshifted = mapped.unshifted
+                let now = { ProcessInfo.processInfo.systemUptime }
+                if let kd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent,
+                   let ku = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent {
+                    if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
+                        kd.setIntegerValueField(f52, value: Int64(ownerCid))
+                        ku.setIntegerValueField(f52, value: Int64(ownerCid))
+                    }
+                    if let f91 = CGEventField(rawValue: 91) {
+                        kd.setIntegerValueField(f91, value: Int64(wid))
+                        ku.setIntegerValueField(f91, value: Int64(wid))
+                    }
+                    if let f92 = CGEventField(rawValue: 92) {
+                        kd.setIntegerValueField(f92, value: Int64(wid))
+                        ku.setIntegerValueField(f92, value: Int64(wid))
+                    }
+                    kd.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                    ku.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                    kd.postToPid(pid)
+                    usleep(5_000)
+                    ku.postToPid(pid)
+                    backendUsed = "nsevent_pid"
+                    usleep(7_000)
+                    continue
+                }
+            }
+
+            var utf16 = Array(String(ch).utf16)
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                sendKeyEvent(down)
+                usleep(4_000)
+                sendKeyEvent(up)
+                usleep(6_000)
+            }
+        }
+
+        return StepOutcome(op: "type", ok: true, backend: backendUsed, detail: "chars=\(text.count)")
+    }
+
+    private func tryBackgroundAXType(pid: pid_t, text: String, replace: Bool, lastPoint: CGPoint?) -> StepOutcome? {
+        let appAX = AXUIElementCreateApplication(pid)
+        var targetElem: AXUIElement? = nil
+
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appAX, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let f = focusedRef, CFGetTypeID(f) == AXUIElementGetTypeID() {
+            targetElem = (f as! AXUIElement)
+        } else if let pt = lastPoint {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appAX, Float(pt.x), Float(pt.y), &hit) == .success {
+                targetElem = hit
+            }
+        }
+
+        guard let elem = targetElem else { return nil }
+
+        if replace {
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(elem, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue {
+                if AXUIElementSetAttributeValue(elem, kAXValueAttribute as CFString, text as CFString) == .success {
+                    return StepOutcome(op: "type", ok: true, backend: "ax_value", detail: "replaced chars=\(text.count)")
+                }
+            }
+        } else {
+            var selSettable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(elem, kAXSelectedTextAttribute as CFString, &selSettable) == .success, selSettable.boolValue {
+                if AXUIElementSetAttributeValue(elem, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+                    return StepOutcome(op: "type", ok: true, backend: "ax_selected_text", detail: "inserted chars=\(text.count)")
+                }
+            }
+        }
+        return nil
+    }
+
+    func pasteText(_ text: String, background: Bool, pid: pid_t?, windowID: CGWindowID?, windowBounds: CGRect?, lastPoint: CGPoint?) -> StepOutcome {
+        let pb = NSPasteboard.general
+        let savedString = pb.string(forType: .string)
+
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        usleep(25_000)
+
+        let res = pressKey(spec: "cmd+v", modifiers: [], background: background, pid: pid, windowID: windowID, windowBounds: windowBounds, lastPoint: lastPoint)
+        usleep(90_000)
+
+        pb.clearContents()
+        if let old = savedString {
+            pb.setString(old, forType: .string)
+        }
+        return StepOutcome(op: "paste", ok: res.ok, backend: res.backend, detail: "chars=\(text.count)")
+    }
+
+    // MARK: - Key & Hotkey (NSEvent-backed in Background!)
+
+    func pressKey(
+        spec: String,
+        modifiers: [String],
+        background: Bool,
+        pid: pid_t?,
+        windowID: CGWindowID?,
+        windowBounds: CGRect?,
+        lastPoint: CGPoint?
+    ) -> StepOutcome {
+        let parts = spec.split(separator: "+").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
+        var modList = modifiers.map { $0.lowercased() }
+        var keyName = spec.lowercased()
+
+        if parts.count > 1 {
+            modList.append(contentsOf: parts.dropLast())
+            keyName = parts.last ?? ""
+        }
+
+        guard let keyCode = Self.virtualKeyCode(for: keyName) else {
+            return StepOutcome(op: "key", ok: false, backend: "error", detail: "Unknown key: \(spec)")
+        }
+
+        let (cgFlags, nsFlags) = Self.parseModifierFlags(modList)
+
+        if background, let pid = pid, let wid = windowID, wid != 0 {
+            let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
+            _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
+            usleep(20_000)
+            postWindowBoundFlagsChanged(flags: cgFlags, pid: pid, windowID: wid, ownerCid: ownerCid)
+            usleep(6_000)
+
+            let pt = lastPoint ?? windowBounds.map { CGPoint(x: $0.midX, y: $0.midY) } ?? .zero
+            if let lp = lastPoint {
+                _ = postWindowBoundMouse(
+                    type: .mouseMoved, globalPoint: lp, windowBounds: windowBounds,
+                    pid: pid, windowID: wid, ownerCid: ownerCid, clickCount: 0,
+                    eventNumber: nextEventNumber(), pressure: 0, modifiers: nsFlags
+                )
+                usleep(12_000)
+            }
+            let nsLoc = Self.toNSEventWindowLocation(globalPoint: pt, windowBounds: windowBounds)
+            let chars = Self.charactersForKey(keyName)
+            let now = { ProcessInfo.processInfo.systemUptime }
+
+            if let kd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent,
+               let ku = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent {
+                if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
+                    kd.setIntegerValueField(f52, value: Int64(ownerCid))
+                    ku.setIntegerValueField(f52, value: Int64(ownerCid))
+                }
+                if let f91 = CGEventField(rawValue: 91) {
+                    kd.setIntegerValueField(f91, value: Int64(wid))
+                    ku.setIntegerValueField(f91, value: Int64(wid))
+                }
+                if let f92 = CGEventField(rawValue: 92) {
+                    kd.setIntegerValueField(f92, value: Int64(wid))
+                    ku.setIntegerValueField(f92, value: Int64(wid))
+                }
+                kd.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                ku.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                kd.postToPid(pid)
+                usleep(28_000)
+                ku.postToPid(pid)
+                if !cgFlags.isEmpty {
+                    usleep(8_000)
+                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                }
+                return StepOutcome(op: "key", ok: true, backend: "nsevent_pid", detail: spec)
+            }
+        }
+
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else {
+            return StepOutcome(op: "key", ok: false, backend: "error", detail: "Failed to build key CGEvent")
+        }
+        down.flags = cgFlags
+        up.flags = cgFlags
+        down.timestamp = SkyLightBridge.nowNanoseconds()
+        down.post(tap: .cghidEventTap)
+        usleep(22_000)
+        up.timestamp = SkyLightBridge.nowNanoseconds()
+        up.post(tap: .cghidEventTap)
+        return StepOutcome(op: "key", ok: true, backend: "hid_global", detail: spec)
+    }
+
+    static func asciiKeyCodeAndShift(for ch: Character) -> (keyCode: CGKeyCode, shift: Bool, unshifted: String)? {
+        let shiftedMap: [Character: String] = [
+            "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+            "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`"
+        ]
+        if let base = shiftedMap[ch], let code = virtualKeyCode(for: base) {
+            return (code, true, base)
+        }
+        let s = String(ch)
+        let lower = s.lowercased()
+        if let code = virtualKeyCode(for: lower) {
+            let isUpper = (s != lower) && (s == s.uppercased())
+            return (code, isUpper, lower)
+        }
+        return nil
+    }
+
+    static func charactersForKey(_ name: String) -> String {
+        switch name {
+        case "return", "enter": return "\r"
+        case "tab": return "\t"
+        case "space", " ": return " "
+        case "escape", "esc": return "\u{1B}"
+        case "backspace", "delete": return "\u{7F}"
+        default: return name.count == 1 ? name : ""
+        }
+    }
+
+    static func virtualKeyCode(for name: String) -> CGKeyCode? {
+        let map: [String: CGKeyCode] = [
+            "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
+            "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10,
+            "t": 0x11, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18,
+            "9": 0x19, "7": 0x1A, "-": 0x1B, "8": 0x1C, "0": 0x1D, "]": 0x1E, "o": 0x1F, "u": 0x20,
+            "[": 0x21, "i": 0x22, "p": 0x23, "l": 0x25, "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29,
+            "\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E, ".": 0x2F, "`": 0x32,
+            "numpad0": 0x52, "numpad1": 0x53, "numpad2": 0x54, "numpad3": 0x55, "numpad4": 0x56,
+            "numpad5": 0x57, "numpad6": 0x58, "numpad7": 0x59, "numpad8": 0x5B, "numpad9": 0x5C,
+            "return": 0x24, "enter": 0x24,
+            "tab": 0x30,
+            "space": 0x31, " ": 0x31,
+            "backspace": 0x33, "delete": 0x33,
+            "forwarddelete": 0x75, "del": 0x75,
+            "escape": 0x35, "esc": 0x35,
+            "left": 0x7B, "arrowleft": 0x7B,
+            "right": 0x7C, "arrowright": 0x7C,
+            "down": 0x7D, "arrowdown": 0x7D,
+            "up": 0x7E, "arrowup": 0x7E,
+            "home": 0x73, "end": 0x77,
+            "pageup": 0x74, "pagedown": 0x79,
+            "f1": 0x7A, "f2": 0x78, "f3": 0x63, "f4": 0x76, "f5": 0x60, "f6": 0x61,
+            "f7": 0x62, "f8": 0x64, "f9": 0x65, "f10": 0x6D, "f11": 0x67, "f12": 0x6F,
+            "plus": 0x18, "minus": 0x1B
+        ]
+        return map[name]
+    }
+}

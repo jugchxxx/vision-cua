@@ -1,0 +1,14 @@
+# VisionCUA (Multimodal Background macOS GUI Control)
+
+When operating native macOS GUI applications, prefer the `vision-cua` MCP server (`windows`, `look`, `act`) over `cua-driver`:
+
+1. **Background-first (never hijack the user's cursor or focus):** Always locate the target window with `windows` (visible windows sorted frontmost & largest first; `action: "launch" | "focus" | "move_resize"`, `include_hidden: true` if needed) and pass `window_id` (or `app`) to `look` and `act`. By default `act` runs with `background: true` (semantic AX + verified window-bound `NSEvent`/SkyLight PID + modifier sync) without moving the cursor or raising the window. Only fall back to `background: false` or `op: "focus"` if `changed: false` proves the app strictly rejects background input.
+2. **Inspect visuals via `read_file`:** Both `look` and `act` write PID-safe local captures to `image_path` (and `video_path` when recording). Call `read_file` on `image_path` / `video_path` directly.
+3. **First-shot precision (`0..1000`, `ruler`, `zoom`, `keep_zoom`):**
+   - Pass `ruler: true` to `look` for subtle edge-only `0..1000` tick marks (zero clutter over center UI) when targeting small buttons on wide displays.
+   - For tiny controls or dense text, call `look(window_id, zoom: [x1, y1, x2, y2])` for a 1:1 Retina crop, then pass `frame_id` into `act` (add `keep_zoom: true` when making repeated clicks inside the same zoomed toolbar/panel).
+4. **Batch multi-step workflows in one `act` call:**
+   - Supported `steps` ops: `click` (`x, y, button: left|right|middle, count, modifiers, method`), `move` (`x, y`), `drag` (`from, to, button: left|right|middle, modifiers, duration_ms`), `scroll` (`x, y, dx, dy, modifiers`), `type` (`text, replace`), `paste` (`text` — fastest & safest for Cyrillic, emoji, and Electron/web text fields), `key` (`key` e.g. `cmd+k`, `numpad0`, `Return`, `Escape`, `modifiers`), `menu` (`path: ["File", "Export", ...]` — background `AXMenuBar` invocation, faster & cleaner than clicking dropdown menus), `wait` (`ms`), `focus`.
+   - For hover-sensitive apps (Blender, 3D/CAD, Figma), pair `move` + `key` (or `drag` with `button: "middle"` / `modifiers: ["shift"]`) inside one `act` batch; `act` waits for GPU frame-diff `settle` and returns `changed`, `changed_pct`, `changed_bbox`, `image_path`, and `steps`.
+5. **Micro-video for dynamic UI:** Pass `watch_seconds` (with optional `audio: true`) to `look` or `record: true` to `act`, then inspect `video_path` with `read_file`.
+6. **Session HUD & Kill-switch:** The inner-window Google light and vector `AGY` cursor stay continuously visible (`thinking…`) between calls so nothing flickers; pass `done: true` on your final `act`/`look` call to fade the HUD out cleanly immediately. Double-pressing `Esc` aborts any running batch or recording immediately.

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="84" height="52" viewBox="0 0 84 52" fill="none">
+  <defs>
+    <linearGradient id="googleDart" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="35%" stop-color="#EA4335"/>
+      <stop offset="70%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <linearGradient id="googleStar" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="45%" stop-color="#EA4335"/>
+      <stop offset="75%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <linearGradient id="bodyGrad" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#1E2538"/>
+      <stop offset="55%" stop-color="#0E121D"/>
+      <stop offset="100%" stop-color="#07090F"/>
+    </linearGradient>
+    <linearGradient id="specGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3.0"/>
+    </filter>
+    <filter id="drop" x="-30%" y="-30%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="1.8" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Soft Google 4-color underglow -->
+  <path d="M 6.2 4.6 C 5.5 3.2 6.8 1.9 8.2 2.6 L 26.8 11.9 C 28.3 12.6 28.0 14.8 26.4 15.2 L 18.0 17.3 C 17.3 17.5 16.8 18.0 16.6 18.7 L 14.1 26.9 C 13.6 28.5 11.4 28.7 10.7 27.2 Z"
+        fill="url(#googleDart)" opacity="0.62" filter="url(#glow)"/>
+
+  <!-- Sleek swept-wing dart pointer (hotspot at 6.2, 4.6) -->
+  <g filter="url(#drop)">
+    <path d="M 6.2 4.6 C 5.5 3.2 6.8 1.9 8.2 2.6 L 26.8 11.9 C 28.3 12.6 28.0 14.8 26.4 15.2 L 18.0 17.3 C 17.3 17.5 16.8 18.0 16.6 18.7 L 14.1 26.9 C 13.6 28.5 11.4 28.7 10.7 27.2 Z"
+          fill="url(#bodyGrad)" stroke="#FFFFFF" stroke-width="1.55" stroke-linejoin="round"/>
+    <!-- Subtle specular facet on upper-right wing -->
+    <path d="M 8.0 4.2 L 24.8 12.6 L 16.8 14.8 Z" fill="url(#specGrad)"/>
+    <!-- Crisp inner Google prismatic hairline -->
+    <path d="M 8.1 5.1 L 24.4 13.2 L 17.2 15.1 C 15.9 15.4 14.9 16.4 14.6 17.7 L 12.6 24.2 Z"
+          fill="none" stroke="url(#googleDart)" stroke-width="0.95" opacity="0.9" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Tight glass AGY pill with true vector 4-point Gemini sparkle -->
+  <g transform="translate(20, 23)" filter="url(#drop)">
+    <rect x="0" y="0" width="44" height="16" rx="8" fill="#0B0E17" fill-opacity="0.92" stroke="url(#googleDart)" stroke-width="1.05"/>
+    <path d="M 10.0 3.6 C 10.2 6.3 11.2 7.3 13.9 8.0 C 11.2 8.7 10.2 9.7 10.0 12.4 C 9.8 9.7 8.8 8.7 6.1 8.0 C 8.8 7.3 9.8 6.3 10.0 3.6 Z"
+          fill="url(#googleStar)"/>
+    <text x="17.5" y="11.1" fill="#FFFFFF" font-family="-apple-system, SF Pro Rounded, sans-serif" font-size="8.4" font-weight="700" letter-spacing="0.55">AGY</text>
+  </g>
+</svg>
