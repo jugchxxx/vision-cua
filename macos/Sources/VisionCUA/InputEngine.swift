@@ -579,43 +579,88 @@ final class InputEngine {
         return StepOutcome(op: "drag", ok: true, backend: "hid_global", detail: "\(btn) \(steps)steps")
     }
 
+    /// Patches serialized CGEvent tag `0x0002c039` (`windowLocation`) from `(-1.0f, -1.0f)` to exact window-local
+    /// `(localX, localY)` in big-endian IEEE-754 Float32 so Chromium/Electron/Cocoa/Telegram accept background scrollWheel!
+    private static func patchWindowLocation(_ event: CGEvent, globalPoint: CGPoint, windowBounds: CGRect?) -> CGEvent {
+        guard let wb = windowBounds, let cfData = event.data else { return event }
+        var bytes = [UInt8](cfData as Data)
+        let marker: [UInt8] = [0x00, 0x02, 0xc0, 0x39]
+        guard bytes.count >= 16,
+              let idx = (0..<(bytes.count - 12)).first(where: {
+                  bytes[$0] == marker[0] && bytes[$0 + 1] == marker[1]
+                      && bytes[$0 + 2] == marker[2] && bytes[$0 + 3] == marker[3]
+              }) else {
+            return event
+        }
+        let lx = Float32(globalPoint.x - wb.minX).bitPattern.bigEndian
+        let ly = Float32(globalPoint.y - wb.minY).bitPattern.bigEndian
+        withUnsafeBytes(of: lx) { raw in for i in 0..<4 { bytes[idx + 4 + i] = raw[i] } }
+        withUnsafeBytes(of: ly) { raw in for i in 0..<4 { bytes[idx + 8 + i] = raw[i] } }
+        return CGEvent(withDataAllocator: nil, data: Data(bytes) as CFData) ?? event
+    }
+
     func scroll(at point: CGPoint, dx: Int, dy: Int, modifiers: [String] = [], background: Bool, pid: pid_t?, windowID: CGWindowID?, windowBounds: CGRect?) -> StepOutcome {
         let (cgMods, nsMods) = Self.parseModifierFlags(modifiers)
         let src = CGEventSource(stateID: .hidSystemState)
-        guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else {
-            return StepOutcome(op: "scroll", ok: false, backend: "error", detail: "Failed to create scroll event")
-        }
-        ev.location = point
-        ev.flags = cgMods
 
         if background, let pid = pid {
             if let wid = windowID, wid != 0 {
                 let ownerCid = SkyLightBridge.shared.windowOwnerConnectionID(for: wid)
                 if !cgMods.isEmpty {
                     _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
-                    usleep(18_000)
+                    usleep(14_000)
                 }
                 postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
-                usleep(5_000)
+                usleep(4_000)
                 _ = postWindowBoundMouse(
                     type: .mouseMoved, globalPoint: point, windowBounds: windowBounds,
                     pid: pid, windowID: wid, ownerCid: ownerCid, clickCount: 0,
                     eventNumber: nextEventNumber(), pressure: 0, modifiers: nsMods
                 )
-                usleep(18_000)
-                SkyLightBridge.stampBackgroundEvent(ev, pid: pid, windowID: wid, ownerCid: ownerCid)
-                let res = SkyLightBridge.shared.postToPid(pid, event: ev)
+                usleep(12_000)
+
+                // Smooth multi-pulse pixel scroll with exact patched tag 0x39 windowLocation
+                let totalPxY = dy * 28
+                let totalPxX = dx * 28
+                let pulses = max(1, min(6, max(abs(dy), abs(dx)) / 3))
+                for p in 0..<pulses {
+                    if KillSwitch.shared.isAborted() { break }
+                    let stepY = Int32(totalPxY / pulses + (p == pulses - 1 ? totalPxY % pulses : 0))
+                    let stepX = Int32(totalPxX / pulses + (p == pulses - 1 ? totalPxX % pulses : 0))
+                    guard let rawEv = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) else {
+                        continue
+                    }
+                    rawEv.location = point
+                    rawEv.flags = cgMods
+                    rawEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    SkyLightBridge.stampBackgroundEvent(rawEv, pid: pid, windowID: wid, ownerCid: ownerCid)
+                    let ev = Self.patchWindowLocation(rawEv, globalPoint: point, windowBounds: windowBounds)
+                    ev.timestamp = SkyLightBridge.nowNanoseconds()
+                    ev.postToPid(pid)
+                    if p + 1 < pulses { usleep(16_000) }
+                }
+
                 if !cgMods.isEmpty {
                     usleep(8_000)
                     postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
                 }
-                return StepOutcome(op: "scroll", ok: true, backend: res.backend, detail: "dx=\(dx),dy=\(dy)")
+                return StepOutcome(op: "scroll", ok: true, backend: "cg_window_scroll", detail: "dx=\(dx),dy=\(dy)")
             } else {
+                guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else {
+                    return StepOutcome(op: "scroll", ok: false, backend: "error", detail: "Failed to create scroll event")
+                }
+                ev.location = point
+                ev.flags = cgMods
                 SkyLightBridge.stampBackgroundEvent(ev, pid: pid, windowID: windowID)
                 let res = SkyLightBridge.shared.postToPid(pid, event: ev)
                 return StepOutcome(op: "scroll", ok: true, backend: res.backend, detail: "dx=\(dx),dy=\(dy)")
             }
         } else {
+            guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) else {
+                return StepOutcome(op: "scroll", ok: false, backend: "error", detail: "Failed to create scroll event")
+            }
+            ev.location = point
+            ev.flags = cgMods
             if let moveEv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
                 moveEv.timestamp = SkyLightBridge.nowNanoseconds()
                 moveEv.post(tap: .cghidEventTap)
