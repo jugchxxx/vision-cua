@@ -5,7 +5,26 @@ import AppKit
 
 final class WindowManager {
     static let shared = WindowManager()
+    private let axEnableLock = NSLock()
+    private var axEnabledPids: Set<pid_t> = []
     private init() {}
+
+    /// Activates Chromium/Electron/WebKit background Accessibility trees (disabled by default until requested).
+    /// Cached per PID so subsequent calls cost 0ms.
+    func ensureAppAXEnabled(pid: pid_t) {
+        guard AXIsProcessTrusted(), pid > 0 else { return }
+        let alreadyDone = axEnableLock.withLock { axEnabledPids.contains(pid) }
+        if alreadyDone { return }
+        _ = axEnableLock.withLock { axEnabledPids.insert(pid) }
+
+        let appAX = AXUIElementCreateApplication(pid)
+        let rManual = AXUIElementSetAttributeValue(appAX, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let rEnhanced = AXUIElementSetAttributeValue(appAX, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        if rManual == .success || rEnhanced == .success {
+            // Brief one-time settle while Chromium/Electron materializes its live AX tree
+            usleep(140_000)
+        }
+    }
 
     func primaryDisplayBounds() -> CGRect {
         return CGDisplayBounds(CGMainDisplayID())
@@ -305,6 +324,7 @@ final class WindowManager {
     /// Only called when explicitly requested via `look(ax_hints: true)`.
     func collectCompactAXHints(pid: pid_t, windowID: CGWindowID, viewport: ViewportState, maxHints: Int = 60) -> [AXHint] {
         guard AXIsProcessTrusted() else { return [] }
+        ensureAppAXEnabled(pid: pid)
         let appAX = AXUIElementCreateApplication(pid)
         guard let rootWin = findAXWindow(appAX: appAX, windowID: windowID) else { return [] }
 

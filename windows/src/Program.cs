@@ -29,7 +29,7 @@ namespace VisionCUA
                     var wins = WindowManager.Shared.ListWindows();
                     var report = new JsonObject
                     {
-                        ["version"] = "0.2.2",
+                        ["version"] = "0.2.3",
                         ["platform"] = "windows",
                         ["primary_display"] = new JsonArray(screen.Width, screen.Height),
                         ["window_count"] = wins.Count,

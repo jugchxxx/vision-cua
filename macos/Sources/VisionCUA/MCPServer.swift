@@ -95,7 +95,7 @@ final class MCPServer {
                 ]),
                 "serverInfo": .object([
                     "name": .string("vision-cua"),
-                    "version": .string("0.2.2")
+                    "version": .string("0.2.3")
                 ]),
                 "instructions": .string(
                     "Fast multimodal macOS GUI control using normalized 0..1000 coordinates. " +
@@ -516,6 +516,18 @@ final class MCPServer {
         return (.display(CGMainDisplayID()), nil, nil, nil)
     }
 
+    /// Resolves exact HUD bounds & windowID: for window targets uses the exact window;
+    /// for full-screen captures hugs the frontmost app window (never covering Menu Bar or Dock!).
+    private func resolveHUDTarget(target: CaptureTarget, fallbackBounds: CGRect) -> (bounds: CGRect, wid: CGWindowID?) {
+        if case .window(let wid, _) = target {
+            return (fallbackBounds, wid)
+        }
+        if let front = WindowManager.shared.listWindows().first(where: { $0.isFrontmost }) {
+            return (front.bounds, front.windowID)
+        }
+        return (fallbackBounds, nil)
+    }
+
     // MARK: - look
 
     private func handleLook(args: JSONValue) async -> JSONValue {
@@ -568,17 +580,14 @@ final class MCPServer {
 
             let raw = try await CaptureEngine.shared.grabRawImage(target: target, forceFresh: watchSec == nil)
             if showOverlay {
-                let widOpt: CGWindowID? = {
-                    if case .window(let wid, _) = target { return wid }
-                    return nil
-                }()
+                let hud = resolveHUDTarget(target: target, fallbackBounds: raw.bounds)
                 OverlayHUD.shared.showWindowGlow(
-                    quartzBounds: raw.bounds,
+                    quartzBounds: hud.bounds,
                     status: isDone ? "done ✓" : (zoomNums != nil ? "zoomed · thinking…" : "thinking…"),
                     recording: false,
-                    targetWindowID: widOpt
+                    targetWindowID: hud.wid
                 )
-                OverlayHUD.shared.ensureCursorVisible(in: raw.bounds)
+                OverlayHUD.shared.ensureCursorVisible(in: hud.bounds)
                 OverlayHUD.shared.scheduleFadeOut(after: isDone ? 0.75 : 24.0)
             }
             let captureMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
@@ -703,12 +712,13 @@ final class MCPServer {
                 createdAt: CFAbsoluteTimeGetCurrent()
             )
 
+            let hudTarget = resolveHUDTarget(target: target, fallbackBounds: activeVP.targetBounds)
             if showOverlay {
                 OverlayHUD.shared.showWindowGlow(
-                    quartzBounds: activeVP.targetBounds,
+                    quartzBounds: hudTarget.bounds,
                     status: wantRecord ? "recording ●" : (background ? "background active" : "acting"),
                     recording: wantRecord,
-                    targetWindowID: targetWID
+                    targetWindowID: hudTarget.wid
                 )
             }
 
@@ -757,7 +767,7 @@ final class MCPServer {
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                     let method = step["method"]?.stringValue ?? "auto"
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)clicking\(wantRecord ? " ●" : "")", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)clicking\(wantRecord ? " ●" : "")", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.glideCursor(to: pt, duration: 0.08)
                         try? await Task.sleep(nanoseconds: 45_000_000)
                         OverlayHUD.shared.pulseClick(at: pt, button: btn, count: cnt)
@@ -808,7 +818,7 @@ final class MCPServer {
                     let trackHUD = showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen
                     if trackHUD {
                         let dragLabel = btn == "middle" ? "orbiting" : "dragging"
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)\(dragLabel)", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)\(dragLabel)", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.pulseClick(at: fPt, button: btn, count: 1)
                     }
                     let out = InputEngine.shared.drag(
@@ -835,7 +845,7 @@ final class MCPServer {
                     let dy = step["dy"]?.intValue ?? -5
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)scrolling", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)scrolling", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.glideCursor(to: pt, duration: 0.10)
                         let arrow = dy < 0 ? "↓" : (dy > 0 ? "↑" : (dx < 0 ? "←" : "→"))
                         let modPrefix = mods.isEmpty ? "" : (mods.joined(separator: "+") + "+")
@@ -852,7 +862,7 @@ final class MCPServer {
                     let replace = step["replace"]?.boolValue ?? false
                     let method = step["method"]?.stringValue ?? "auto"
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)typing", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)typing", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "⌨ \(text)", style: "type")
                     }
                     let out = InputEngine.shared.typeText(
@@ -874,7 +884,7 @@ final class MCPServer {
                         continue
                     }
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)pasting", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)pasting", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "📋 \(text)", style: "type")
                     }
                     usedBackgroundKeyHint = true
@@ -888,7 +898,7 @@ final class MCPServer {
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
                         let label = mods.isEmpty ? keySpec : (mods.joined(separator: "+") + "+" + keySpec)
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)key \(label)", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)key \(label)", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "⌘ \(label)", style: "key")
                     }
                     usedBackgroundKeyHint = true
@@ -906,7 +916,7 @@ final class MCPServer {
                     }
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
                         let label = path.joined(separator: " › ")
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: activeVP.targetBounds, status: "\(stepTag)menu", recording: wantRecord, targetWindowID: targetWID)
+                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)menu", recording: wantRecord, targetWindowID: hudTarget.wid)
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "☰ \(label)", style: "key")
                     }
                     let res = WindowManager.shared.invokeMenuBar(pid: pid, path: path)
@@ -932,8 +942,9 @@ final class MCPServer {
             }
 
             // Restore user's previous key focus cleanly if we sent a background SkyLight key-window hint
+            // (85ms grace window lets async Electron/Chromium renderers finish processing mouseUp/keys first!)
             if usedBackgroundKeyHint, let prev = prevFront, let tPid = targetPID, prev.pid != tPid, prev.windowID != 0 {
-                usleep(20_000)
+                usleep(85_000)
                 _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: prev.pid, windowID: prev.windowID)
             }
 
@@ -943,12 +954,12 @@ final class MCPServer {
 
             if showOverlay && !aborted {
                 OverlayHUD.shared.showWindowGlow(
-                    quartzBounds: activeVP.targetBounds,
+                    quartzBounds: hudTarget.bounds,
                     status: isDone ? "done ✓" : "thinking…",
                     recording: false,
-                    targetWindowID: targetWID
+                    targetWindowID: hudTarget.wid
                 )
-                OverlayHUD.shared.ensureCursorVisible(in: activeVP.targetBounds)
+                OverlayHUD.shared.ensureCursorVisible(in: hudTarget.bounds)
                 OverlayHUD.shared.scheduleFadeOut(after: isDone ? 0.75 : 24.0)
             }
 

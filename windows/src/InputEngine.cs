@@ -563,7 +563,7 @@ namespace VisionCUA
             Thread.Sleep(25);
 
             var res = PressKey("ctrl+v", Array.Empty<string>(), background, hwnd);
-            Thread.Sleep(85);
+            Thread.Sleep(200);
 
             Win32SetClipboardText(saved);
             return new StepOutcome { Op = "paste", Ok = res.Ok, Backend = res.Backend, Detail = $"chars={text.Length}" };

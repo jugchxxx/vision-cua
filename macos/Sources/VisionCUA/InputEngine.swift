@@ -311,6 +311,7 @@ final class InputEngine {
     }
 
     private func tryBackgroundAXClick(pid: pid_t, point: CGPoint, windowBounds: CGRect?) -> StepOutcome? {
+        WindowManager.shared.ensureAppAXEnabled(pid: pid)
         let appAX = AXUIElementCreateApplication(pid)
         var rawHit: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(appAX, Float(point.x), Float(point.y), &rawHit)
@@ -735,6 +736,7 @@ final class InputEngine {
     }
 
     private func tryBackgroundAXType(pid: pid_t, text: String, replace: Bool, lastPoint: CGPoint?) -> StepOutcome? {
+        WindowManager.shared.ensureAppAXEnabled(pid: pid)
         let appAX = AXUIElementCreateApplication(pid)
         var targetElem: AXUIElement? = nil
 
@@ -778,7 +780,8 @@ final class InputEngine {
         usleep(25_000)
 
         let res = pressKey(spec: "cmd+v", modifiers: [], background: background, pid: pid, windowID: windowID, windowBounds: windowBounds, lastPoint: lastPoint)
-        usleep(90_000)
+        // Wait 220ms before restoring previous clipboard so async Electron/Chromium renderers finish reading Cmd+V
+        usleep(220_000)
 
         pb.clearContents()
         if let old = savedString {
