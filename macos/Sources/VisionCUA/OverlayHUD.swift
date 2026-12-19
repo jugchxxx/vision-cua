@@ -54,6 +54,65 @@ private enum GoogleLight {
     }
 }
 
+// MARK: - Crisp Native CoreGraphics Text Layer (Razor-Sharp on Both 1x 1440p & 2x Retina)
+
+private final class CrispTextLayer: CALayer {
+    var attributedText: NSAttributedString = NSAttributedString() {
+        didSet { setNeedsDisplay() }
+    }
+    var alignment: NSTextAlignment = .left {
+        didSet { setNeedsDisplay() }
+    }
+
+    override init() {
+        super.init()
+        self.isOpaque = false
+        self.contentsScale = NSScreen.main?.backingScaleFactor ?? 1.0
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        if let other = layer as? CrispTextLayer {
+            self.attributedText = other.attributedText
+            self.alignment = other.alignment
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(in ctx: CGContext) {
+        guard attributedText.length > 0, bounds.width > 1, bounds.height > 1 else { return }
+        ctx.saveGState()
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSmoothFonts(true)
+        ctx.setAllowsFontSubpixelPositioning(true)
+        ctx.setShouldSubpixelPositionFonts(true)
+
+        // Flip to standard AppKit drawing context for NSAttributedString
+        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+
+        let sz = attributedText.size()
+        let drawX: CGFloat
+        switch alignment {
+        case .center:
+            drawX = floor((bounds.width - sz.width) / 2.0)
+        case .right:
+            drawX = floor(bounds.width - sz.width)
+        default:
+            drawX = 0.0
+        }
+        let drawY = floor((bounds.height - sz.height) / 2.0)
+        attributedText.draw(at: NSPoint(x: drawX, y: drawY))
+
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.restoreGState()
+    }
+}
+
 // MARK: - Strictly Inner-Window Volumetric Google Edge-Light View
 
 private final class InnerWindowGlowView: NSView {
@@ -87,7 +146,7 @@ private final class InnerWindowGlowView: NSView {
     private let pillRimMask = CAShapeLayer()
     private let pillGlowDot = CALayer()
     private let pillDotGrad = CAGradientLayer()
-    private let bannerTextLayer = CATextLayer()
+    private let bannerTextLayer = CrispTextLayer()
 
     private var isRecordingStyle = false
     private var lastAppName: String? = nil
@@ -194,8 +253,8 @@ private final class InnerWindowGlowView: NSView {
         pillGlowDot.addSublayer(pillDotGrad)
         pillLayer.addSublayer(pillGlowDot)
 
-        bannerTextLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        bannerTextLayer.alignmentMode = .left
+        bannerTextLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 1.0
+        bannerTextLayer.alignment = .left
         pillLayer.addSublayer(bannerTextLayer)
 
         startAnimations()
@@ -272,11 +331,11 @@ private final class InnerWindowGlowView: NSView {
             pillDotGrad.colors = cols; pillDotGrad.locations = locs
         }
 
-        // Rich two-tone banner label: "AGY is using <App>" or "AGY is controlling computer"
-        let boldFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
-        let medFont = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        let whiteAttr: [NSAttributedString.Key: Any] = [.font: boldFont, .foregroundColor: NSColor.white]
-        let mutedAttr: [NSAttributedString.Key: Any] = [.font: medFont, .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.78, blue: 0.89, alpha: 0.96)]
+        // Clean, airy native typography: "AGY is using <App>" or "AGY is controlling computer"
+        let semiFont = NSFont.systemFont(ofSize: 13.0, weight: .semibold)
+        let regFont = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        let whiteAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor.white, .kern: 0.15]
+        let mutedAttr: [NSAttributedString.Key: Any] = [.font: regFont, .foregroundColor: NSColor(calibratedRed: 0.74, green: 0.80, blue: 0.90, alpha: 0.95), .kern: 0.1]
 
         let attrStr = NSMutableAttributedString()
         attrStr.append(NSAttributedString(string: "AGY", attributes: whiteAttr))
@@ -288,12 +347,13 @@ private final class InnerWindowGlowView: NSView {
             attrStr.append(NSAttributedString(string: recording ? " is recording " : " is using ", attributes: mutedAttr))
             attrStr.append(NSAttributedString(string: cleanApp, attributes: whiteAttr))
         }
-        bannerTextLayer.string = attrStr
+        bannerTextLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        bannerTextLayer.attributedText = attrStr
 
         let textSize = attrStr.size()
         let textW = ceil(textSize.width)
         let pillH: CGFloat = 34.0
-        let pillW = textW + 46.0
+        let pillW = ceil(textW + 48.0)
 
         let w = bounds.width
         let h = bounds.height
@@ -331,10 +391,10 @@ private final class InnerWindowGlowView: NSView {
             g.position = center
         }
 
-        // Top-center Dynamic-Island banner pill tucked neatly at the very top inside the window
+        // Top-center Dynamic-Island banner pill snapped to integer pixels
         let topInset: CGFloat = (h > 120) ? 10.0 : 6.0
-        let px = (w - pillW) / 2.0
-        let py = max(6.0, h - topInset - pillH)
+        let px = floor((w - pillW) / 2.0)
+        let py = floor(max(6.0, h - topInset - pillH))
         pillLayer.frame = CGRect(x: px, y: py, width: pillW, height: pillH)
         pillLayer.cornerRadius = pillH / 2.0
 
@@ -344,13 +404,13 @@ private final class InnerWindowGlowView: NSView {
         pillRimGrad.position = CGPoint(x: pillW / 2.0, y: pillH / 2.0)
         pillRimMask.path = CGPath(roundedRect: CGRect(x: 0.8, y: 0.8, width: pillW - 1.6, height: pillH - 1.6), cornerWidth: pillH / 2.0 - 0.8, cornerHeight: pillH / 2.0 - 0.8, transform: nil)
 
-        let iconSize: CGFloat = recording ? 10.0 : 15.0
-        pillGlowDot.frame = CGRect(x: 13.0, y: (pillH - iconSize) / 2.0, width: iconSize, height: iconSize)
+        let iconSize: CGFloat = recording ? 10.0 : 14.0
+        pillGlowDot.frame = CGRect(x: 13.0, y: floor((pillH - iconSize) / 2.0), width: iconSize, height: iconSize)
         pillGlowDot.cornerRadius = recording ? iconSize / 2.0 : 0.0
         pillGlowDot.mask = recording ? nil : Self.buildGeminiSparkleMask(size: iconSize)
         pillDotGrad.frame = CGRect(x: -4, y: -4, width: iconSize + 8, height: iconSize + 8)
 
-        bannerTextLayer.frame = CGRect(x: 33.0, y: (pillH - ceil(textSize.height)) / 2.0 - 0.5, width: textW + 6.0, height: ceil(textSize.height) + 2.0)
+        bannerTextLayer.frame = CGRect(x: 33.0, y: 0.0, width: textW + 8.0, height: pillH)
 
         CATransaction.commit()
     }
@@ -376,9 +436,9 @@ private final class VirtualCursorView: NSView {
     private let badgeRimGrad = CAGradientLayer()
     private let badgeRimMask = CAShapeLayer()
     private let badgeStarGrad = CAGradientLayer()
-    private let badgeText = CATextLayer()
+    private let badgeText = CrispTextLayer()
     private let toastLayer = CALayer()
-    private let toastText = CATextLayer()
+    private let toastText = CrispTextLayer()
     private var customCursorImage: CGImage?
 
     override init(frame: NSRect) {
@@ -403,7 +463,7 @@ private final class VirtualCursorView: NSView {
     private func setupLayers() {
         guard let root = self.layer else { return }
         let tip = Self.tipOffset
-        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let scale = NSScreen.main?.backingScaleFactor ?? 1.0
 
         // Maps SVG coordinates (Y-down, hotspot at 6.2, 4.6) into AppKit/CALayer (Y-up, hotspot at tip)
         func svgPt(_ sx: CGFloat, _ sy: CGFloat) -> CGPoint {
@@ -568,8 +628,8 @@ private final class VirtualCursorView: NSView {
             rimGrad.add(rimSpin, forKey: "rimSpin")
         }
 
-        // Enlarged, super-readable frosted-glass status bubble right beside the dart ("✦ AGY · clicking")
-        let pillH: CGFloat = 26.0
+        // Crisp, pixel-aligned frosted-glass status bubble right beside the dart ("✦ AGY · clicking")
+        let pillH: CGFloat = 28.0
         badgeLayer.cornerRadius = pillH / 2.0
         badgeLayer.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.095, alpha: 0.94).cgColor
         badgeLayer.shadowColor = NSColor.black.cgColor
@@ -617,15 +677,15 @@ private final class VirtualCursorView: NSView {
         badgeLayer.addSublayer(badgeStarGrad)
 
         badgeText.contentsScale = scale
-        badgeText.alignmentMode = .left
+        badgeText.alignment = .left
         badgeLayer.addSublayer(badgeText)
         cursorContainer.addSublayer(badgeLayer)
 
         updateStatus("thinking…", recording: false)
 
-        toastLayer.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.10, alpha: 0.93).cgColor
-        toastLayer.cornerRadius = 10.0
-        toastLayer.borderWidth = 1.1
+        toastLayer.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.10, alpha: 0.94).cgColor
+        toastLayer.cornerRadius = 11.0
+        toastLayer.borderWidth = 1.0
         toastLayer.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.28).cgColor
         toastLayer.shadowColor = NSColor.black.cgColor
         toastLayer.shadowOpacity = 0.5
@@ -635,22 +695,20 @@ private final class VirtualCursorView: NSView {
         root.addSublayer(toastLayer)
 
         toastText.contentsScale = scale
-        toastText.font = NSFont.monospacedSystemFont(ofSize: 11.0, weight: .semibold)
-        toastText.fontSize = 11.0
-        toastText.foregroundColor = NSColor.white.cgColor
-        toastText.alignmentMode = .center
+        toastText.alignment = .center
         toastLayer.addSublayer(toastText)
     }
 
     func updateStatus(_ status: String, recording: Bool) {
         let tip = Self.tipOffset
-        let clean = String(status.trimmingCharacters(in: .whitespacesAndNewlines).prefix(28))
+        let clean = String(status.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
 
-        let boldFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
-        let semiFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let agyAttr: [NSAttributedString.Key: Any] = [.font: boldFont, .foregroundColor: NSColor.white]
-        let sepAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor(calibratedRed: 0.58, green: 0.65, blue: 0.78, alpha: 0.90)]
-        let stAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor(calibratedRed: 0.92, green: 0.95, blue: 1.0, alpha: 0.98)]
+        // Crisp regular/medium weights + tabular digits so 1x 1440p displays stay razor-sharp with zero bold smear
+        let agyFont = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
+        let stFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .regular)
+        let agyAttr: [NSAttributedString.Key: Any] = [.font: agyFont, .foregroundColor: NSColor.white, .kern: 0.2]
+        let sepAttr: [NSAttributedString.Key: Any] = [.font: stFont, .foregroundColor: NSColor(calibratedRed: 0.56, green: 0.64, blue: 0.78, alpha: 0.85)]
+        let stAttr: [NSAttributedString.Key: Any] = [.font: stFont, .foregroundColor: NSColor(calibratedRed: 0.91, green: 0.94, blue: 1.0, alpha: 0.97), .kern: 0.1]
 
         let attr = NSMutableAttributedString(string: "AGY", attributes: agyAttr)
         if !clean.isEmpty {
@@ -660,8 +718,8 @@ private final class VirtualCursorView: NSView {
 
         let textSize = attr.size()
         let textW = ceil(textSize.width)
-        let pillH: CGFloat = 26.0
-        let pillW = max(64.0, min(230.0, textW + 38.0))
+        let pillH: CGFloat = 28.0
+        let pillW = ceil(max(68.0, min(250.0, textW + 40.0)))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -671,15 +729,16 @@ private final class VirtualCursorView: NSView {
         badgeRimGrad.colors = cols
         badgeRimGrad.locations = locs
 
-        badgeLayer.frame = CGRect(x: tip.x + 15.0, y: tip.y - 45.0, width: pillW, height: pillH)
+        badgeLayer.frame = CGRect(x: floor(tip.x + 15.0), y: floor(tip.y - 46.0), width: pillW, height: pillH)
         badgeRimHost.frame = CGRect(x: 0, y: 0, width: pillW, height: pillH)
         let diag = hypot(pillW, pillH) + 10.0
         badgeRimGrad.bounds = CGRect(x: 0, y: 0, width: diag, height: diag)
         badgeRimGrad.position = CGPoint(x: pillW / 2.0, y: pillH / 2.0)
         badgeRimMask.path = CGPath(roundedRect: CGRect(x: 0.7, y: 0.7, width: pillW - 1.4, height: pillH - 1.4), cornerWidth: pillH / 2.0 - 0.7, cornerHeight: pillH / 2.0 - 0.7, transform: nil)
 
-        badgeText.string = attr
-        badgeText.frame = CGRect(x: 24.5, y: (pillH - ceil(textSize.height)) / 2.0 - 0.5, width: pillW - 32.0, height: ceil(textSize.height) + 2.0)
+        badgeText.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        badgeText.attributedText = attr
+        badgeText.frame = CGRect(x: 25.0, y: 0.0, width: pillW - 33.0, height: pillH)
 
         CATransaction.commit()
     }
@@ -783,17 +842,24 @@ private final class VirtualCursorView: NSView {
 
     func showToast(_ text: String, borderColor: CGColor = GoogleLight.blue) {
         let clean = String(text.prefix(28))
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)]
-        let w = max(52, ceil((clean as NSString).size(withAttributes: attrs).width) + 20)
-        let h: CGFloat = 24
+        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor(calibratedRed: 0.94, green: 0.96, blue: 1.0, alpha: 0.98),
+            .kern: 0.15
+        ]
+        let attr = NSAttributedString(string: clean, attributes: attrs)
+        let w = ceil(max(56.0, attr.size().width + 22.0))
+        let h: CGFloat = 24.0
         let tip = Self.tipOffset
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         toastLayer.borderColor = borderColor.copy(alpha: 0.78)
-        toastLayer.frame = CGRect(x: tip.x + 15, y: tip.y - 77, width: w, height: h)
-        toastText.string = clean
-        toastText.frame = CGRect(x: 0, y: 4.5, width: w, height: 15)
+        toastLayer.frame = CGRect(x: floor(tip.x + 15.0), y: floor(tip.y - 78.0), width: w, height: h)
+        toastText.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        toastText.attributedText = attr
+        toastText.frame = CGRect(x: 0.0, y: 0.0, width: w, height: h)
         CATransaction.commit()
 
         let fade = CAKeyframeAnimation(keyPath: "opacity")
@@ -1002,9 +1068,14 @@ final class OverlayHUD {
         return (p, v)
     }
 
+    private static func snappedCursorOrigin(for appKitPt: NSPoint) -> NSPoint {
+        let half = VirtualCursorView.canvasSize / 2.0
+        return NSPoint(x: (appKitPt.x - half).rounded(), y: (appKitPt.y - half).rounded())
+    }
+
     private func ensureCursorPanel(at appKitPt: NSPoint) -> (HUDPanel, VirtualCursorView) {
         let sz = VirtualCursorView.canvasSize
-        let origin = NSPoint(x: appKitPt.x - sz / 2, y: appKitPt.y - sz / 2)
+        let origin = Self.snappedCursorOrigin(for: appKitPt)
         if let p = cursorPanel, let v = cursorView {
             return (p, v)
         }
@@ -1117,9 +1188,8 @@ final class OverlayHUD {
             }
             if self.isPointOccluded(defaultPt) { return }
             let (panel, _) = self.ensureCursorPanel(at: defaultAppKit)
-            let sz = VirtualCursorView.canvasSize
             self.currentCursorAppKit = defaultAppKit
-            panel.setFrameOrigin(NSPoint(x: defaultAppKit.x - sz / 2, y: defaultAppKit.y - sz / 2))
+            panel.setFrameOrigin(Self.snappedCursorOrigin(for: defaultAppKit))
             self.orderCursorPanelOnMainThread(panel)
             if panel.alphaValue < 0.99 {
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -1159,9 +1229,8 @@ final class OverlayHUD {
             self.glideTimer?.cancel()
             self.glideTimer = nil
             let (panel, _) = self.ensureCursorPanel(at: targetAppKit)
-            let sz = VirtualCursorView.canvasSize
             self.currentCursorAppKit = targetAppKit
-            panel.setFrameOrigin(NSPoint(x: targetAppKit.x - sz / 2, y: targetAppKit.y - sz / 2))
+            panel.setFrameOrigin(Self.snappedCursorOrigin(for: targetAppKit))
             self.orderCursorPanelOnMainThread(panel)
             panel.alphaValue = 1.0
         }
@@ -1188,14 +1257,13 @@ final class OverlayHUD {
 
             let startPt = self.currentCursorAppKit ?? targetAppKit
             let dist = hypot(targetAppKit.x - startPt.x, targetAppKit.y - startPt.y)
-            let sz = VirtualCursorView.canvasSize
 
             self.glideTimer?.cancel()
             self.glideTimer = nil
 
             if dist < 4.0 || duration <= 0.02 {
                 self.currentCursorAppKit = targetAppKit
-                panel.setFrameOrigin(NSPoint(x: targetAppKit.x - sz / 2, y: targetAppKit.y - sz / 2))
+                panel.setFrameOrigin(Self.snappedCursorOrigin(for: targetAppKit))
                 return
             }
 
@@ -1216,7 +1284,7 @@ final class OverlayHUD {
                 let y = inv * inv * startPt.y + 2 * inv * t * ctrl.y + t * t * targetAppKit.y
                 let pt = NSPoint(x: x, y: y)
                 self.currentCursorAppKit = pt
-                panel.setFrameOrigin(NSPoint(x: x - sz / 2, y: y - sz / 2))
+                panel.setFrameOrigin(Self.snappedCursorOrigin(for: pt))
                 if rawT >= 1.0 {
                     self.glideTimer?.cancel()
                     self.glideTimer = nil
@@ -1235,11 +1303,10 @@ final class OverlayHUD {
             if self.isPointOccluded(quartzPoint) { return }
             self.cancelFadeOut()
             let (panel, view) = self.ensureCursorPanel(at: targetAppKit)
-            let sz = VirtualCursorView.canvasSize
             self.glideTimer?.cancel()
             self.glideTimer = nil
             self.currentCursorAppKit = targetAppKit
-            panel.setFrameOrigin(NSPoint(x: targetAppKit.x - sz / 2, y: targetAppKit.y - sz / 2))
+            panel.setFrameOrigin(Self.snappedCursorOrigin(for: targetAppKit))
             self.orderCursorPanelOnMainThread(panel)
             panel.alphaValue = 1.0
 
