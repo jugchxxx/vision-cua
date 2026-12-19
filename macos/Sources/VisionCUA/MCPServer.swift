@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import AppKit
 
 final class MCPServer {
     private let encoder: JSONEncoder = {
@@ -95,7 +96,7 @@ final class MCPServer {
                 ]),
                 "serverInfo": .object([
                     "name": .string("vision-cua"),
-                    "version": .string("0.2.5")
+                    "version": .string("0.2.6")
                 ]),
                 "instructions": .string(
                     "Fast multimodal macOS GUI control using normalized 0..1000 coordinates. " +
@@ -517,9 +518,10 @@ final class MCPServer {
     }
 
     /// Resolves exact HUD bounds, windowID, appName, and full-control state:
-    /// - Background window target -> "AGY is using <App>" strictly on that window.
-    /// - Full-screen (`screen: true`) or foreground control (`background: false`) -> "AGY is controlling computer"
-    ///   hugging the frontmost app window (never covering Menu Bar or Dock!).
+    /// - Specific window target -> ALWAYS hardware-anchored strictly to that window (`wid`) at `.normal` level
+    ///   ("AGY is using <App>"), so switching to any other app NEVER shows the glow on unrelated windows!
+    /// - Explicit full-screen (`screen: true`, no target window) -> "AGY is controlling computer" inset to
+    ///   `NSScreen.main.visibleFrame` (never covering Menu Bar or Dock, never hijacking a random app window).
     private func resolveHUDTarget(
         target: CaptureTarget,
         fallbackBounds: CGRect,
@@ -527,10 +529,12 @@ final class MCPServer {
         fullControl: Bool
     ) -> (bounds: CGRect, wid: CGWindowID?, appName: String?, controllingComputer: Bool) {
         if case .window(let wid, _) = target {
-            return (fallbackBounds, wid, fallbackApp, fullControl)
+            return (fallbackBounds, wid, fallbackApp, false)
         }
-        if let front = WindowManager.shared.listWindows().first(where: { $0.isFrontmost }) {
-            return (front.bounds, front.windowID, front.appName, true)
+        let primaryH = CGDisplayBounds(CGMainDisplayID()).height
+        if let vf = NSScreen.main?.visibleFrame, vf.width > 100, vf.height > 100 {
+            let qRect = CGRect(x: vf.minX, y: primaryH - vf.maxY, width: vf.width, height: vf.height)
+            return (qRect, nil, nil, true)
         }
         return (fallbackBounds, nil, nil, true)
     }
@@ -597,7 +601,8 @@ final class MCPServer {
                     targetWindowID: hud.wid
                 )
                 OverlayHUD.shared.ensureCursorVisible(in: hud.bounds)
-                OverlayHUD.shared.scheduleFadeOut(after: isDone ? 0.75 : 24.0)
+                let holdSec: Double = isDone ? 0.75 : (hud.wid != nil ? 24.0 : 4.0)
+                OverlayHUD.shared.scheduleFadeOut(after: holdSec)
             }
             let captureMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
 
@@ -720,6 +725,20 @@ final class MCPServer {
                 windowTitle: before.title,
                 createdAt: CFAbsoluteTimeGetCurrent()
             )
+
+            // If foreground mode (`background: false`) targets a specific window, guarantee that window is raised
+            // and unobscured BEFORE posting global HID events so clicks NEVER land on whatever app is above it!
+            if !background, let wid = targetWID, let pid = targetPID {
+                let firstIsFocus = steps.first?["op"]?.stringValue?.lowercased() == "focus"
+                if !firstIsFocus {
+                    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    let vis = WindowManager.shared.visibleFraction(windowID: wid, bounds: activeVP.targetBounds)
+                    if frontPid != pid || vis < 0.92 {
+                        _ = WindowManager.shared.focusWindow(windowID: wid, app: activeVP.appName)
+                        try? await Task.sleep(nanoseconds: 110_000_000)
+                    }
+                }
+            }
 
             let hudTarget = resolveHUDTarget(target: target, fallbackBounds: activeVP.targetBounds, fallbackApp: activeVP.appName, fullControl: !background)
             if showOverlay {
@@ -940,6 +959,7 @@ final class MCPServer {
 
                 case "focus":
                     let res = WindowManager.shared.focusWindow(windowID: targetWID, app: activeVP.appName)
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                     outcomes.append(StepOutcome(op: "focus", ok: res.ok, backend: "workspace", detail: res.message))
 
                 default:
@@ -973,7 +993,8 @@ final class MCPServer {
                     targetWindowID: hudTarget.wid
                 )
                 OverlayHUD.shared.ensureCursorVisible(in: hudTarget.bounds)
-                OverlayHUD.shared.scheduleFadeOut(after: isDone ? 0.75 : 24.0)
+                let holdSec: Double = isDone ? 0.75 : (hudTarget.wid != nil ? 24.0 : 4.0)
+                OverlayHUD.shared.scheduleFadeOut(after: holdSec)
             }
 
             // 3. Smart visual settle & post-action frame capture

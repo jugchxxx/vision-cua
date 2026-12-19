@@ -185,7 +185,36 @@ final class InputEngine {
         fc.postToPid(pid)
     }
 
-    /// Posts an NSEvent-backed mouse CGEvent directly to `pid` with windowID (51/91/92) and ownerCid (52) stamped.
+    private static func cgFlags(from ns: NSEvent.ModifierFlags) -> CGEventFlags {
+        var cg: CGEventFlags = []
+        if ns.contains(.command) { cg.insert(.maskCommand) }
+        if ns.contains(.shift) { cg.insert(.maskShift) }
+        if ns.contains(.option) { cg.insert(.maskAlternate) }
+        if ns.contains(.control) { cg.insert(.maskControl) }
+        if ns.contains(.function) { cg.insert(.maskSecondaryFn) }
+        return cg
+    }
+
+    private static func cgMouseTypeAndButton(from type: NSEvent.EventType) -> (CGEventType, CGMouseButton)? {
+        switch type {
+        case .mouseMoved:        return (.mouseMoved, .left)
+        case .leftMouseDown:     return (.leftMouseDown, .left)
+        case .leftMouseUp:       return (.leftMouseUp, .left)
+        case .leftMouseDragged:  return (.leftMouseDragged, .left)
+        case .rightMouseDown:    return (.rightMouseDown, .right)
+        case .rightMouseUp:      return (.rightMouseUp, .right)
+        case .rightMouseDragged: return (.rightMouseDragged, .right)
+        case .otherMouseDown:    return (.otherMouseDown, .center)
+        case .otherMouseUp:      return (.otherMouseUp, .center)
+        case .otherMouseDragged: return (.otherMouseDragged, .center)
+        default:                 return nil
+        }
+    }
+
+    /// Posts a pixel-exact window-bound mouse CGEvent directly to `pid` with:
+    /// - exact global Quartz `cg.location = globalPoint` (works on any window offset & multi-monitor!)
+    /// - exact window-local Quartz `tag 0x0002c039 = (localX, localY)` (decodes pixel-exact `NSEvent.locationInWindow`!)
+    /// - stamped windowID (`51/91/92`), `ownerCid` (`52`), and `.eventTargetUnixProcessID`.
     private func postWindowBoundMouse(
         type: NSEvent.EventType,
         globalPoint: CGPoint,
@@ -201,32 +230,27 @@ final class InputEngine {
         dx: Int64 = 0,
         dy: Int64 = 0
     ) -> Bool {
-        let nsLoc = Self.toNSEventWindowLocation(globalPoint: globalPoint, windowBounds: windowBounds)
-        guard let cg = NSEvent.mouseEvent(
-            with: type,
-            location: nsLoc,
-            modifierFlags: modifiers,
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: Int(windowID),
-            context: nil,
-            eventNumber: eventNumber,
-            clickCount: clickCount,
-            pressure: pressure
-        )?.cgEvent else {
+        guard let (cgType, cgBtn) = Self.cgMouseTypeAndButton(from: type),
+              let raw = CGEvent(mouseEventSource: nil, mouseType: cgType, mouseCursorPosition: globalPoint, mouseButton: cgBtn) else {
             return false
         }
+        raw.flags = Self.cgFlags(from: modifiers)
+        raw.setIntegerValueField(.mouseEventNumber, value: Int64(eventNumber))
+        if clickCount > 0 {
+            raw.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+        }
         if buttonNumber != 0 {
-            cg.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+            raw.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
         }
-        if dx != 0 { cg.setIntegerValueField(.mouseEventDeltaX, value: dx) }
-        if dy != 0 { cg.setIntegerValueField(.mouseEventDeltaY, value: dy) }
-        if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
-            cg.setIntegerValueField(f52, value: Int64(ownerCid))
+        if dx != 0 { raw.setIntegerValueField(.mouseEventDeltaX, value: dx) }
+        if dy != 0 { raw.setIntegerValueField(.mouseEventDeltaY, value: dy) }
+        if pressure > 0 {
+            raw.setDoubleValueField(.mouseEventPressure, value: Double(pressure))
         }
-        if let f91 = CGEventField(rawValue: 91) { cg.setIntegerValueField(f91, value: Int64(windowID)) }
-        if let f92 = CGEventField(rawValue: 92) { cg.setIntegerValueField(f92, value: Int64(windowID)) }
-        cg.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-        cg.postToPid(pid)
+        SkyLightBridge.stampBackgroundEvent(raw, pid: pid, windowID: windowID, ownerCid: ownerCid)
+        let ev = Self.patchWindowLocation(raw, globalPoint: globalPoint, windowBounds: windowBounds)
+        ev.timestamp = SkyLightBridge.nowNanoseconds()
+        ev.postToPid(pid)
         return true
     }
 
@@ -740,24 +764,18 @@ final class InputEngine {
                 let s = String(ch)
                 let unshifted = mapped.unshifted
                 let now = { ProcessInfo.processInfo.systemUptime }
-                if let kd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent,
-                   let ku = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent {
-                    if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
-                        kd.setIntegerValueField(f52, value: Int64(ownerCid))
-                        ku.setIntegerValueField(f52, value: Int64(ownerCid))
-                    }
-                    if let f91 = CGEventField(rawValue: 91) {
-                        kd.setIntegerValueField(f91, value: Int64(wid))
-                        ku.setIntegerValueField(f91, value: Int64(wid))
-                    }
-                    if let f92 = CGEventField(rawValue: 92) {
-                        kd.setIntegerValueField(f92, value: Int64(wid))
-                        ku.setIntegerValueField(f92, value: Int64(wid))
-                    }
-                    kd.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-                    ku.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+                if let rawKd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent,
+                   let rawKu = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: s, charactersIgnoringModifiers: unshifted, isARepeat: false, keyCode: mapped.keyCode)?.cgEvent {
+                    rawKd.location = pt
+                    rawKu.location = pt
+                    SkyLightBridge.stampBackgroundEvent(rawKd, pid: pid, windowID: wid, ownerCid: ownerCid)
+                    SkyLightBridge.stampBackgroundEvent(rawKu, pid: pid, windowID: wid, ownerCid: ownerCid)
+                    let kd = Self.patchWindowLocation(rawKd, globalPoint: pt, windowBounds: windowBounds)
+                    let ku = Self.patchWindowLocation(rawKu, globalPoint: pt, windowBounds: windowBounds)
+                    kd.timestamp = SkyLightBridge.nowNanoseconds()
                     kd.postToPid(pid)
                     usleep(5_000)
+                    ku.timestamp = SkyLightBridge.nowNanoseconds()
                     ku.postToPid(pid)
                     backendUsed = "nsevent_pid"
                     usleep(7_000)
@@ -881,24 +899,18 @@ final class InputEngine {
             let chars = Self.charactersForKey(keyName)
             let now = { ProcessInfo.processInfo.systemUptime }
 
-            if let kd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent,
-               let ku = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent {
-                if ownerCid != 0, let f52 = CGEventField(rawValue: 52) {
-                    kd.setIntegerValueField(f52, value: Int64(ownerCid))
-                    ku.setIntegerValueField(f52, value: Int64(ownerCid))
-                }
-                if let f91 = CGEventField(rawValue: 91) {
-                    kd.setIntegerValueField(f91, value: Int64(wid))
-                    ku.setIntegerValueField(f91, value: Int64(wid))
-                }
-                if let f92 = CGEventField(rawValue: 92) {
-                    kd.setIntegerValueField(f92, value: Int64(wid))
-                    ku.setIntegerValueField(f92, value: Int64(wid))
-                }
-                kd.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-                ku.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+            if let rawKd = NSEvent.keyEvent(with: .keyDown, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent,
+               let rawKu = NSEvent.keyEvent(with: .keyUp, location: nsLoc, modifierFlags: nsFlags, timestamp: now(), windowNumber: Int(wid), context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode)?.cgEvent {
+                rawKd.location = pt
+                rawKu.location = pt
+                SkyLightBridge.stampBackgroundEvent(rawKd, pid: pid, windowID: wid, ownerCid: ownerCid)
+                SkyLightBridge.stampBackgroundEvent(rawKu, pid: pid, windowID: wid, ownerCid: ownerCid)
+                let kd = Self.patchWindowLocation(rawKd, globalPoint: pt, windowBounds: windowBounds)
+                let ku = Self.patchWindowLocation(rawKu, globalPoint: pt, windowBounds: windowBounds)
+                kd.timestamp = SkyLightBridge.nowNanoseconds()
                 kd.postToPid(pid)
                 usleep(28_000)
+                ku.timestamp = SkyLightBridge.nowNanoseconds()
                 ku.postToPid(pid)
                 if !cgFlags.isEmpty {
                     usleep(8_000)

@@ -114,7 +114,8 @@ final class WindowManager {
         ]
 
         let filterLower = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [WindowInfo] = []
+        var appMatchedResults: [WindowInfo] = []
+        var titleOnlyResults: [WindowInfo] = []
 
         for entry in rawList {
             let layer = (entry[kCGWindowLayer as String] as? Int) ?? 0
@@ -148,12 +149,14 @@ final class WindowManager {
                 if let appObj = appObj, appObj.activationPolicy == .prohibited { continue }
             }
 
+            var matchedAppName = true
             if let f = filterLower, !f.isEmpty {
-                let matches = ownerName.lowercased().contains(f)
+                let appHit = ownerName.lowercased().contains(f)
                     || bundleID.lowercased().contains(f)
                     || bundleBaseName.lowercased().contains(f)
-                    || title.lowercased().contains(f)
-                if !matches { continue }
+                let titleHit = title.lowercased().contains(f)
+                if !appHit && !titleHit { continue }
+                matchedAppName = appHit
             }
 
             let x1 = Int(((bounds.minX - displayBounds.minX) / dw * 1000.0).rounded())
@@ -161,7 +164,7 @@ final class WindowManager {
             let x2 = Int(((bounds.maxX - displayBounds.minX) / dw * 1000.0).rounded())
             let y2 = Int(((bounds.maxY - displayBounds.minY) / dh * 1000.0).rounded())
 
-            results.append(WindowInfo(
+            let info = WindowInfo(
                 windowID: wid,
                 pid: pid,
                 appName: ownerName,
@@ -172,8 +175,18 @@ final class WindowManager {
                 isOnScreen: onScreen,
                 isFrontmost: pid == frontPid,
                 layer: layer
-            ))
+            )
+            if matchedAppName {
+                appMatchedResults.append(info)
+            } else {
+                titleOnlyResults.append(info)
+            }
         }
+
+        // If `appFilter` matched real application names/bundle IDs (e.g. "Resolve" -> "DaVinci Resolve"),
+        // NEVER pollute or override with unrelated windows whose title happens to mention that word
+        // (like an IDE/browser tab titled "DaVinci Resolve MCP Access")!
+        let results = appMatchedResults.isEmpty ? titleOnlyResults : appMatchedResults
 
         return results.sorted { a, b in
             if a.isFrontmost != b.isFrontmost { return a.isFrontmost }
@@ -192,7 +205,10 @@ final class WindowManager {
             let exact = candidates.filter {
                 $0.appName.lowercased() == q || $0.bundleID.lowercased() == q
             }
-            let pool = exact.isEmpty ? candidates : exact
+            let appSub = candidates.filter {
+                $0.appName.lowercased().contains(q) || $0.bundleID.lowercased().contains(q)
+            }
+            let pool = !exact.isEmpty ? exact : (!appSub.isEmpty ? appSub : candidates)
             return pool.sorted { a, b in
                 if a.isOnScreen != b.isOnScreen { return a.isOnScreen }
                 return (a.bounds.width * a.bounds.height) > (b.bounds.width * b.bounds.height)

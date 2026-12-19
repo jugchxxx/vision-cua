@@ -133,7 +133,8 @@ namespace VisionCUA
 
             string? filterLower = string.IsNullOrWhiteSpace(appFilter) ? null : appFilter.Trim().ToLowerInvariant();
             var procCache = new Dictionary<int, (string name, string path)>();
-            var results = new List<WindowInfo>();
+            var appMatchedResults = new List<WindowInfo>();
+            var titleOnlyResults = new List<WindowInfo>();
 
             var noiseClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
@@ -189,12 +190,14 @@ namespace VisionCUA
                     procCache[pid] = pInfo;
                 }
 
+                bool matchedAppName = true;
                 if (filterLower != null)
                 {
-                    bool matches = pInfo.name.ToLowerInvariant().Contains(filterLower)
-                        || pInfo.path.ToLowerInvariant().Contains(filterLower)
-                        || title.ToLowerInvariant().Contains(filterLower);
-                    if (!matches) return true;
+                    bool appHit = pInfo.name.ToLowerInvariant().Contains(filterLower)
+                        || pInfo.path.ToLowerInvariant().Contains(filterLower);
+                    bool titleHit = title.ToLowerInvariant().Contains(filterLower);
+                    if (!appHit && !titleHit) return true;
+                    matchedAppName = appHit;
                 }
 
                 int x1 = (int)Math.Round((bounds.Left - display.Left) / dw * 1000.0);
@@ -202,7 +205,7 @@ namespace VisionCUA
                 int x2 = (int)Math.Round((bounds.Right - display.Left) / dw * 1000.0);
                 int y2 = (int)Math.Round((bounds.Bottom - display.Top) / dh * 1000.0);
 
-                results.Add(new WindowInfo
+                var info = new WindowInfo
                 {
                     WindowID = hwnd.ToInt64(),
                     Pid = pid,
@@ -213,10 +216,13 @@ namespace VisionCUA
                     BoundsNorm = new[] { x1, y1, x2, y2 },
                     IsOnScreen = onScreen,
                     IsFrontmost = hwnd == fgHwnd || pidU == fgPid
-                });
+                };
+                if (matchedAppName) appMatchedResults.Add(info);
+                else titleOnlyResults.Add(info);
                 return true;
             }, IntPtr.Zero);
 
+            var results = appMatchedResults.Count > 0 ? appMatchedResults : titleOnlyResults;
             results.Sort((a, b) =>
             {
                 if (a.IsFrontmost != b.IsFrontmost) return a.IsFrontmost ? -1 : 1;
@@ -239,8 +245,12 @@ namespace VisionCUA
                 string q = app.Trim().ToLowerInvariant();
                 var candidates = ListWindows(app, includeOffscreen: true);
                 var exact = candidates.Where(w => w.AppName.ToLowerInvariant() == q).ToList();
-                var pool = exact.Count > 0 ? exact : candidates;
-                return pool.FirstOrDefault();
+                var appSub = candidates.Where(w => w.AppName.ToLowerInvariant().Contains(q) || w.ProcessPath.ToLowerInvariant().Contains(q)).ToList();
+                var pool = exact.Count > 0 ? exact : (appSub.Count > 0 ? appSub : candidates);
+                return pool
+                    .OrderByDescending(w => w.IsOnScreen)
+                    .ThenByDescending(w => (long)w.Bounds.Width * w.Bounds.Height)
+                    .FirstOrDefault();
             }
             return null;
         }

@@ -74,7 +74,7 @@ namespace VisionCUA
                     {
                         ["protocolVersion"] = proto,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.5" },
+                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.6" },
                         ["instructions"] =
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` by default — never moves the user's cursor or steals focus). " +
@@ -392,10 +392,7 @@ namespace VisionCUA
             CaptureTarget target, Rectangle fallbackBounds, string? fallbackApp, bool fullControl)
         {
             if (!target.IsDisplay)
-                return (fallbackBounds, target.Hwnd, fallbackApp, fullControl);
-            var front = WindowManager.Shared.ListWindows().FirstOrDefault(w => w.IsFrontmost);
-            if (front != null)
-                return (front.Bounds, new IntPtr(front.WindowID), front.AppName, true);
+                return (fallbackBounds, target.Hwnd, fallbackApp, false);
             return (fallbackBounds, IntPtr.Zero, null, true);
         }
 
@@ -535,6 +532,22 @@ namespace VisionCUA
 
                 IntPtr targetHwnd = isWin ? target.Hwnd : IntPtr.Zero;
                 int targetPid = isWin ? target.Pid : 0;
+
+                // If foreground mode targets a specific window, auto-focus it when obscured so HID clicks never hit another window!
+                if (!background && isWin && targetHwnd != IntPtr.Zero)
+                {
+                    bool firstIsFocus = stepsArr[0] is JsonObject s0 && (GetStringOpt(s0, "op") ?? "").Equals("focus", StringComparison.OrdinalIgnoreCase);
+                    if (!firstIsFocus)
+                    {
+                        IntPtr fg = NativeMethods.GetForegroundWindow();
+                        double vis = WindowManager.Shared.VisibleFraction(targetHwnd, activeVP.TargetBounds);
+                        if (fg != targetHwnd || vis < 0.92)
+                        {
+                            WindowManager.Shared.FocusWindow(targetHwnd.ToInt64(), activeVP.AppName);
+                            await Task.Delay(110);
+                        }
+                    }
+                }
 
                 var hud = ResolveHudTarget(target, activeVP.TargetBounds, activeVP.AppName, !background);
                 if (showOverlay)
