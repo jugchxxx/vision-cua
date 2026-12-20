@@ -171,6 +171,8 @@ vision-cua/
 
 ## MCP Directories
 
+[![VisionCUA MCP server](https://glama.ai/mcp/servers/jugchxxx/vision-cua/badges/score.svg)](https://glama.ai/mcp/servers/jugchxxx/vision-cua)
+
 VisionCUA is published in the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=vision-cua) (`io.github.jugchxxx/vision-cua`) and listed on [Glama](https://glama.ai/mcp/servers/jugchxxx/vision-cua), where you can browse the server's tools, check its quality score, or inspect it online using [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## License
