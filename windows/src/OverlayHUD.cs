@@ -48,7 +48,7 @@ namespace VisionCUA
             Handle = NativeMethods.CreateWindowExW(
                 exStyle, WindowClassName, "", NativeMethods.WS_POPUP,
                 0, 0, 1, 1, IntPtr.Zero, IntPtr.Zero, NativeMethods.GetModuleHandleW(null), IntPtr.Zero);
-            if (Handle != IntPtr.Zero)
+            if (Handle != IntPtr.Zero && Environment.GetEnvironmentVariable("VISION_CUA_CAPTURE_HUD") != "1")
             {
                 try { NativeMethods.SetWindowDisplayAffinity(Handle, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
             }

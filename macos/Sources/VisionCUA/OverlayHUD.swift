@@ -27,7 +27,10 @@ private final class HUDPanel: NSPanel {
         self.level = .normal // Hardware-sandwiched directly above ONLY targetWindowID via order(.above, relativeTo:)!
         self.hidesOnDeactivate = false
         self.isReleasedWhenClosed = false
-        self.sharingType = .none // Invisible to ScreenCaptureKit so vision & settle stay 100% pure!
+        // Invisible to ScreenCaptureKit by default so agent vision & settle stay 100% pure;
+        // set VISION_CUA_CAPTURE_HUD=1 when recording marketing/demo videos with the HUD visible.
+        let captureHUD = ProcessInfo.processInfo.environment["VISION_CUA_CAPTURE_HUD"] == "1"
+        self.sharingType = captureHUD ? .readOnly : .none
         self.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 }
