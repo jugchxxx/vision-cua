@@ -81,9 +81,10 @@ namespace VisionCUA
 
         /// <summary>
         /// Captures a background window (even when occluded) via PrintWindow(PW_RENDERFULLCONTENT)
-        /// cropped to exact shadowless DWMWA_EXTENDED_FRAME_BOUNDS, or primary screen via BitBlt.
+        /// cropped to exact shadowless DWMWA_EXTENDED_FRAME_BOUNDS, compositing any visible same-PID
+        /// floating panels/popups above it when `includePanels` is true, or primary screen via BitBlt.
         /// </summary>
-        public (Bitmap image, FrameFingerprint fp, Rectangle bounds, string? appName, string? title) GrabRawImage(CaptureTarget target)
+        public (Bitmap image, FrameFingerprint fp, Rectangle bounds, string? appName, string? title) GrabRawImage(CaptureTarget target, bool includePanels = true)
         {
             if (target.IsDisplay)
             {
@@ -108,6 +109,24 @@ namespace VisionCUA
             {
                 // Fallback to desktop BitBlt if PrintWindow failed
                 captured = CaptureScreenRect(extRect);
+            }
+            else if (includePanels && target.Pid > 0)
+            {
+                // Composite same-PID floating panels, dialogs, and QMenu/QComboBox popups strictly above targetHwnd
+                // (mirrors macOS v0.2.9 app-composite capture without pulling in overlapping foreign apps!)
+                var overlays = WindowManager.Shared.SamePidOverlayWindowsAbove(hwnd, target.Pid, extRect);
+                if (overlays.Count > 0)
+                {
+                    using var g = Graphics.FromImage(captured);
+                    foreach (var ov in overlays)
+                    {
+                        using var ovBmp = CaptureWindowPrintWindow(ov.hwnd, ov.rawRect, ov.extRect);
+                        if (ovBmp != null)
+                        {
+                            g.DrawImage(ovBmp, ov.extRect.Left - extRect.Left, ov.extRect.Top - extRect.Top, ov.extRect.Width, ov.extRect.Height);
+                        }
+                    }
+                }
             }
 
             var fp = FrameFingerprint.FromBitmap(captured);
@@ -172,13 +191,14 @@ namespace VisionCUA
             return bmp;
         }
 
-        /// <summary>Smart visual settle matching macOS v0.2.2 timings (105ms stable window, 22ms poll, 380ms react deadline).</summary>
+        /// <summary>Smart visual settle matching macOS v0.2.9 timings (105ms stable window, 22ms poll, 380ms react deadline).</summary>
         public async Task<(Bitmap image, DiffMetrics metrics, Rectangle bounds, string? appName, string? title)> WaitForSettleAsync(
             CaptureTarget target,
             FrameFingerprint beforeFP,
             int timeoutMs = 1200,
             int stableMs = 105,
-            Func<bool>? abortCheck = null)
+            Func<bool>? abortCheck = null,
+            bool includePanels = true)
         {
             var sw = Stopwatch.StartNew();
             int reactDeadlineMs = Math.Min(380, Math.Max(120, timeoutMs));
@@ -198,7 +218,7 @@ namespace VisionCUA
             {
                 if (abortCheck?.Invoke() == true) break;
 
-                var snap = GrabRawImage(target);
+                var snap = GrabRawImage(target, includePanels);
                 bestImg?.Dispose();
                 bestImg = snap.image;
                 lastBounds = snap.bounds;
@@ -245,7 +265,7 @@ namespace VisionCUA
 
             if (bestImg == null)
             {
-                var snap = GrabRawImage(target);
+                var snap = GrabRawImage(target, includePanels);
                 bestImg = snap.image;
                 lastBounds = snap.bounds;
                 lastApp = snap.appName;

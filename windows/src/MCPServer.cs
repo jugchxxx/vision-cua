@@ -74,13 +74,13 @@ namespace VisionCUA
                     {
                         ["protocolVersion"] = proto,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.6" },
+                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.9" },
                         ["instructions"] =
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
-                            "Prefer targeting a specific background window via `window_id` or `app` (`background: true` by default — never moves the user's cursor or steals focus). " +
+                            "Prefer targeting a specific background window via `window_id` or `app` (`background: true` and `include_panels: true` by default — never moves the user's cursor or steals focus, composites floating panels/popups, and auto-routes clicks to same-PID panels). " +
                             "Workflow: 1) `windows` to find target window_id, 2) `look` (with optional `ruler: true`, `zoom: [x1,y1,x2,y2]`, or `watch_seconds`), " +
                             "3) `act` to batch multiple steps (`click`, `move`, `drag`, `scroll`, `type`, `paste`, `key`, `menu`, `wait`, `focus`) + visual settle in a single call. " +
-                            "Pass `done: true` on the final call to fade out the continuous Google HUD."
+                            "Pass `done: true` on the final call to fade out the continuous Google HUD immediately."
                     };
                     if (id != null) SendResult(id, result);
                     break;
@@ -150,6 +150,7 @@ namespace VisionCUA
                             ["window_id"] = new JsonObject { ["type"] = "integer", ["description"] = "Target window_id (HWND)." },
                             ["app"] = new JsonObject { ["type"] = "string", ["description"] = "Target process name or window title substring." },
                             ["screen"] = new JsonObject { ["type"] = "boolean", ["description"] = "Set true to capture full primary display." },
+                            ["include_panels"] = new JsonObject { ["type"] = "boolean", ["description"] = "Composite floating panels, dialogs, and popups of the same app over the target window (without foreign overlapping apps). Default true." },
                             ["zoom"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "number" }, ["description"] = "Optional [x1, y1, x2, y2] in 0..1000 for 1:1 native-res crop." },
                             ["grid"] = new JsonObject { ["type"] = "boolean", ["description"] = "Overlay full 100..900 coordinate grid. Default false." },
                             ["ruler"] = new JsonObject { ["type"] = "boolean", ["description"] = "Overlay subtle edge-only 0..1000 tick marks (never covers center UI). Default false." },
@@ -180,7 +181,9 @@ namespace VisionCUA
                             ["frame_id"] = new JsonObject { ["type"] = "string" },
                             ["screen"] = new JsonObject { ["type"] = "boolean" },
                             ["background"] = new JsonObject { ["type"] = "boolean", ["description"] = "Default true when targeting a window/app." },
-                            ["focus_hint"] = new JsonObject { ["type"] = "boolean" },
+                            ["include_panels"] = new JsonObject { ["type"] = "boolean", ["description"] = "Auto-route clicks/keys to same-PID floating panels/popups and composite them into post-action capture. Default true." },
+                            ["focus_hint"] = new JsonObject { ["type"] = "boolean", ["description"] = "Temporarily activate target window during batch for Qt/native widgets that require activation, restoring focus only after capture." },
+                            ["keep_focus"] = new JsonObject { ["type"] = "boolean", ["description"] = "Keep target app focused after act completes (default true when background=false, false when background=true)." },
                             ["steps"] = new JsonObject
                             {
                                 ["type"] = "array",
@@ -203,6 +206,7 @@ namespace VisionCUA
                                         ["dy"] = new JsonObject { ["type"] = "integer" },
                                         ["text"] = new JsonObject { ["type"] = "string" },
                                         ["replace"] = new JsonObject { ["type"] = "boolean" },
+                                        ["force_replace"] = new JsonObject { ["type"] = "boolean", ["description"] = "Bypass UIA non-editable focus guard on replace:true for custom canvas text fields." },
                                         ["key"] = new JsonObject { ["type"] = "string" },
                                         ["path"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                                         ["modifiers"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
@@ -279,6 +283,7 @@ namespace VisionCUA
 
         private JsonObject HandleWindows(JsonObject args)
         {
+            OverlayHUD.Shared.KeepSessionAlive(120.0);
             string action = GetStringOpt(args, "action") ?? "list";
             string? app = GetStringOpt(args, "app");
             long? wid = GetLongOpt(args, "window_id");
@@ -288,6 +293,9 @@ namespace VisionCUA
                 case "launch":
                 {
                     if (string.IsNullOrWhiteSpace(app)) return ToolError("Missing 'app' parameter for launch");
+                    string? blocked = PolicyGuard.Shared.Check(app, app, isWrite: true);
+                    if (blocked != null) return ToolError(blocked);
+
                     bool bg = GetBool(args, "background", true);
                     var (ok, msg, pid) = WindowManager.Shared.LaunchApp(app, bg);
                     if (!ok) return ToolError(msg);
@@ -316,6 +324,12 @@ namespace VisionCUA
 
                 case "focus":
                 {
+                    var targetWin = WindowManager.Shared.FindWindow(wid, app);
+                    if (targetWin != null)
+                    {
+                        string? blocked = PolicyGuard.Shared.Check(targetWin.AppName, targetWin.ProcessPath, isWrite: true);
+                        if (blocked != null) return ToolError(blocked);
+                    }
                     var (ok, msg) = WindowManager.Shared.FocusWindow(wid, app);
                     return ok ? ToolSuccess(new JsonObject { ["ok"] = true, ["message"] = msg }) : ToolError(msg);
                 }
@@ -324,6 +338,12 @@ namespace VisionCUA
                 {
                     var bounds = GetDoubleArray(args, "bounds");
                     if (bounds == null) return ToolError("Missing 'bounds': [x1, y1, x2, y2] in 0..1000");
+                    var targetWin = WindowManager.Shared.FindWindow(wid, app);
+                    if (targetWin != null)
+                    {
+                        string? blocked = PolicyGuard.Shared.Check(targetWin.AppName, targetWin.ProcessPath, isWrite: true);
+                        if (blocked != null) return ToolError(blocked);
+                    }
                     var (ok, msg) = WindowManager.Shared.MoveResizeWindow(wid, app, bounds);
                     return ok ? ToolSuccess(new JsonObject { ["ok"] = true, ["message"] = msg }) : ToolError(msg);
                 }
@@ -349,10 +369,38 @@ namespace VisionCUA
         private (CaptureTarget target, WindowInfo? winInfo, ViewportState? baseVp, string? error) ResolveTarget(JsonObject args)
         {
             string? fid = GetStringOpt(args, "frame_id");
+            long? wid = GetLongOpt(args, "window_id");
+            string? app = GetStringOpt(args, "app");
+
             if (!string.IsNullOrEmpty(fid))
             {
                 var vp = CaptureEngine.Shared.GetViewport(fid);
                 if (vp == null) return (CaptureTarget.ForPrimaryDisplay(), null, null, $"Unknown or expired frame_id: {fid}");
+
+                // Bridge: allow `frame_id` from `look(screen: true)` (or another frame) combined with explicit `window_id`/`app`
+                // so 0..1000 coordinates map via `frame_id` while actions & capture target the explicit window!
+                if (wid.HasValue || !string.IsNullOrWhiteSpace(app))
+                {
+                    var explicitWin = WindowManager.Shared.FindWindow(wid, app);
+                    if (explicitWin == null)
+                        return (CaptureTarget.ForPrimaryDisplay(), null, null, $"Target window not found (window_id={wid}, app={app}). Call `windows` to inspect open windows.");
+                    var explicitTarget = CaptureTarget.ForWindow(new IntPtr(explicitWin.WindowID), explicitWin.Pid);
+                    var coordVp = (!vp.Target.IsDisplay && vp.Target.Hwnd == explicitTarget.Hwnd)
+                        ? new ViewportState
+                        {
+                            FrameID = vp.FrameID,
+                            Target = vp.Target,
+                            TargetBounds = explicitWin.Bounds,
+                            CropNorm = vp.CropNorm,
+                            ImageWidth = vp.ImageWidth,
+                            ImageHeight = vp.ImageHeight,
+                            AppName = explicitWin.AppName,
+                            WindowTitle = explicitWin.Title
+                        }
+                        : vp;
+                    return (explicitTarget, explicitWin, coordVp, null);
+                }
+
                 if (!vp.Target.IsDisplay)
                 {
                     var live = WindowManager.Shared.FindWindow(vp.Target.Hwnd.ToInt64(), null);
@@ -375,8 +423,6 @@ namespace VisionCUA
             if (GetBool(args, "screen", false))
                 return (CaptureTarget.ForPrimaryDisplay(), null, null, null);
 
-            long? wid = GetLongOpt(args, "window_id");
-            string? app = GetStringOpt(args, "app");
             if (wid.HasValue || !string.IsNullOrWhiteSpace(app))
             {
                 var win = WindowManager.Shared.FindWindow(wid, app);
@@ -402,6 +448,13 @@ namespace VisionCUA
             var (target, winInfo, _, err) = ResolveTarget(args);
             if (err != null) return ToolError(err);
 
+            if (winInfo != null)
+            {
+                string? blocked = PolicyGuard.Shared.Check(winInfo.AppName, winInfo.ProcessPath, isWrite: false);
+                if (blocked != null) return ToolError(blocked);
+            }
+
+            bool includePanels = GetBool(args, "include_panels", true);
             var zoomNums = GetDoubleArray(args, "zoom");
             bool drawGrid = GetBool(args, "grid", false);
             bool drawRuler = GetBool(args, "ruler", false);
@@ -430,14 +483,18 @@ namespace VisionCUA
                     long deadline = Environment.TickCount64 + (long)(clamped * 1000);
                     while (Environment.TickCount64 < deadline)
                     {
-                        if (KillSwitch.Shared.IsAborted()) { OverlayHUD.Shared.PulseAborted(); break; }
+                        if (KillSwitch.Shared.IsAborted())
+                        {
+                            OverlayHUD.Shared.PulseAborted(KillSwitch.Shared.AbortReason() ?? "double_esc");
+                            break;
+                        }
                         await Task.Delay(50);
                     }
                     var fin = await rec.StopAndEncodeAsync();
                     if (fin.HasValue) { videoPath = fin.Value.path; videoFrames = fin.Value.frames; }
                 }
 
-                var raw = CaptureEngine.Shared.GrabRawImage(target);
+                var raw = CaptureEngine.Shared.GrabRawImage(target, includePanels);
                 using (raw.image)
                 {
                     if (showOverlay)
@@ -445,7 +502,7 @@ namespace VisionCUA
                         var hud = ResolveHudTarget(target, raw.bounds, raw.appName, false);
                         OverlayHUD.Shared.ShowWindowGlow(hud.bounds, isDone ? "done ✓" : (zoomNums != null ? "zoomed · thinking…" : "thinking…"), hud.appName, hud.controllingComputer, false, hud.hwnd);
                         OverlayHUD.Shared.EnsureCursorVisible(hud.bounds);
-                        OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 24.0);
+                        OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 120.0);
                     }
 
                     int captureMs = (int)sw.ElapsedMilliseconds;
@@ -490,17 +547,28 @@ namespace VisionCUA
             }
         }
 
+        private static StepOutcome AnnotateRouted(StepOutcome o, IntPtr usedHwnd, IntPtr targetHwnd)
+        {
+            if (usedHwnd == IntPtr.Zero || usedHwnd == targetHwnd) return o;
+            string suffix = $"(routed->wid={usedHwnd.ToInt64()})";
+            string detail = string.IsNullOrEmpty(o.Detail) ? suffix : $"{o.Detail} {suffix}";
+            return new StepOutcome { Op = o.Op, Ok = o.Ok, Backend = o.Backend, Detail = detail };
+        }
+
         private async Task<JsonObject> HandleActAsync(JsonObject args)
         {
             var sw = Stopwatch.StartNew();
             if (args["steps"] is not JsonArray stepsArr || stepsArr.Count == 0)
                 return ToolError("Missing or empty 'steps' array");
 
-            var (target, _, baseVp, err) = ResolveTarget(args);
+            var (target, winInfo, baseVp, err) = ResolveTarget(args);
             if (err != null) return ToolError(err);
 
             bool isWin = !target.IsDisplay;
             bool background = GetBool(args, "background", isWin);
+            bool includePanels = GetBool(args, "include_panels", true);
+            bool focusHint = GetBool(args, "focus_hint", false);
+            bool keepFocus = GetBool(args, "keep_focus", !background);
             bool wantSettle = GetBool(args, "settle", true);
             int settleTimeoutMs = GetInt(args, "settle_timeout_ms", 1200);
             bool showMarker = GetBool(args, "show_marker", true);
@@ -510,12 +578,28 @@ namespace VisionCUA
             bool showOverlay = GetBool(args, "overlay", true);
             bool isDone = GetBool(args, "done", false);
 
+            // PolicyGuard scoping check (target window or active foreground app in screen mode)
+            if (winInfo != null)
+            {
+                string? blocked = PolicyGuard.Shared.Check(winInfo.AppName, winInfo.ProcessPath, isWrite: true);
+                if (blocked != null) return ToolError(blocked);
+            }
+            else if (!background)
+            {
+                var fgInfo = WindowManager.Shared.ForegroundAppInfo();
+                if (fgInfo.HasValue)
+                {
+                    string? blocked = PolicyGuard.Shared.Check(fgInfo.Value.appName, fgInfo.Value.processPath, isWrite: true);
+                    if (blocked != null) return ToolError(blocked);
+                }
+            }
+
             KillSwitch.Shared.EnsureStarted();
             KillSwitch.Shared.Reset();
 
             try
             {
-                var before = CaptureEngine.Shared.GrabRawImage(target);
+                var before = CaptureEngine.Shared.GrabRawImage(target, includePanels);
                 FrameFingerprint beforeFP = before.fp;
                 var activeVP = baseVp ?? new ViewportState
                 {
@@ -532,24 +616,37 @@ namespace VisionCUA
 
                 IntPtr targetHwnd = isWin ? target.Hwnd : IntPtr.Zero;
                 int targetPid = isWin ? target.Pid : 0;
+                IntPtr prevFgForHint = IntPtr.Zero;
 
+                // focus_hint: temporarily activate target window for Qt/native widgets that require activation,
+                // keeping it focused through WaitForSettleAsync so dropdown popups never collapse before capture!
+                if (background && focusHint && isWin && targetHwnd != IntPtr.Zero)
+                {
+                    IntPtr fgNow = NativeMethods.GetForegroundWindow();
+                    if (fgNow != targetHwnd)
+                    {
+                        prevFgForHint = fgNow;
+                        WindowManager.Shared.FocusWindow(targetHwnd.ToInt64(), before.appName);
+                        await Task.Delay(60);
+                    }
+                }
                 // If foreground mode targets a specific window, auto-focus it when obscured so HID clicks never hit another window!
-                if (!background && isWin && targetHwnd != IntPtr.Zero)
+                else if (!background && isWin && targetHwnd != IntPtr.Zero)
                 {
                     bool firstIsFocus = stepsArr[0] is JsonObject s0 && (GetStringOpt(s0, "op") ?? "").Equals("focus", StringComparison.OrdinalIgnoreCase);
                     if (!firstIsFocus)
                     {
                         IntPtr fg = NativeMethods.GetForegroundWindow();
-                        double vis = WindowManager.Shared.VisibleFraction(targetHwnd, activeVP.TargetBounds);
+                        double vis = WindowManager.Shared.VisibleFraction(targetHwnd, before.bounds);
                         if (fg != targetHwnd || vis < 0.92)
                         {
-                            WindowManager.Shared.FocusWindow(targetHwnd.ToInt64(), activeVP.AppName);
+                            WindowManager.Shared.FocusWindow(targetHwnd.ToInt64(), before.appName);
                             await Task.Delay(110);
                         }
                     }
                 }
 
-                var hud = ResolveHudTarget(target, activeVP.TargetBounds, activeVP.AppName, !background);
+                var hud = ResolveHudTarget(target, before.bounds, before.appName, !background);
                 if (showOverlay)
                 {
                     OverlayHUD.Shared.ShowWindowGlow(hud.bounds, wantRecord ? "recording ●" : (background ? "working…" : "acting…"), hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
@@ -566,196 +663,264 @@ namespace VisionCUA
                 var outcomes = new List<StepOutcome>();
                 var markersGlobal = new List<(Point pt, string label)>();
                 Point? lastPoint = null;
+                IntPtr lastRoutedHwnd = IntPtr.Zero;
+                bool sawPopupRoute = false;
                 bool aborted = false;
-                var winCenter = new Point(activeVP.TargetBounds.X + activeVP.TargetBounds.Width / 2, activeVP.TargetBounds.Y + activeVP.TargetBounds.Height / 2);
+                var winCenter = new Point(before.bounds.X + before.bounds.Width / 2, before.bounds.Y + before.bounds.Height / 2);
                 int totalSteps = stepsArr.Count;
 
-                for (int idx = 0; idx < totalSteps; idx++)
+                IntPtr ResolvePointerHwnd(Point pt)
                 {
-                    if (KillSwitch.Shared.IsAborted())
-                    {
-                        aborted = true;
-                        if (showOverlay) OverlayHUD.Shared.PulseAborted();
-                        break;
-                    }
-                    if (stepsArr[idx] is not JsonObject step) continue;
-                    string op = (GetStringOpt(step, "op") ?? "").ToLowerInvariant();
-                    string stepTag = totalSteps > 1 ? $"{idx + 1}/{totalSteps} · " : "";
-
-                    switch (op)
-                    {
-                        case "click":
-                        {
-                            double? nx = GetDoubleOpt(step, "x"), ny = GetDoubleOpt(step, "y");
-                            if (!nx.HasValue || !ny.HasValue) { outcomes.Add(new StepOutcome { Op = "click", Ok = false, Backend = "error", Detail = "Missing x/y" }); continue; }
-                            var pt = activeVP.ToGlobalPoint(nx.Value, ny.Value);
-                            lastPoint = pt;
-                            markersGlobal.Add((pt, $"{idx + 1}"));
-                            string btn = GetStringOpt(step, "button") ?? "left";
-                            int cnt = GetInt(step, "count", 1);
-                            var mods = GetStringArray(step, "modifiers");
-                            string method = GetStringOpt(step, "method") ?? "auto";
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}clicking{(wantRecord ? " ●" : "")}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.GlideCursor(pt, 80);
-                                await Task.Delay(45);
-                                OverlayHUD.Shared.PulseClick(pt, btn, cnt);
-                            }
-                            outcomes.Add(InputEngine.Shared.Click(pt, btn, cnt, mods, background, targetHwnd, targetPid, method));
-                            break;
-                        }
-
-                        case "move":
-                        {
-                            double? nx = GetDoubleOpt(step, "x"), ny = GetDoubleOpt(step, "y");
-                            if (!nx.HasValue || !ny.HasValue) { outcomes.Add(new StepOutcome { Op = "move", Ok = false, Backend = "error", Detail = "Missing x/y" }); continue; }
-                            var pt = activeVP.ToGlobalPoint(nx.Value, ny.Value);
-                            lastPoint = pt;
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen) OverlayHUD.Shared.GlideCursor(pt, 100);
-                            outcomes.Add(InputEngine.Shared.Move(pt, background, targetHwnd));
-                            break;
-                        }
-
-                        case "drag":
-                        {
-                            var fromArr = GetDoubleArray(step, "from");
-                            var toArr = GetDoubleArray(step, "to");
-                            if (fromArr == null || fromArr.Length != 2 || toArr == null || toArr.Length != 2)
-                            {
-                                outcomes.Add(new StepOutcome { Op = "drag", Ok = false, Backend = "error", Detail = "Missing from/to [x,y]" });
-                                continue;
-                            }
-                            var fPt = activeVP.ToGlobalPoint(fromArr[0], fromArr[1]);
-                            var tPt = activeVP.ToGlobalPoint(toArr[0], toArr[1]);
-                            lastPoint = tPt;
-                            markersGlobal.Add((fPt, "D1"));
-                            markersGlobal.Add((tPt, "D2"));
-                            string btn = GetStringOpt(step, "button") ?? "left";
-                            var mods = GetStringArray(step, "modifiers");
-                            int dur = GetInt(step, "duration_ms", 360);
-                            bool trackHud = showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen;
-                            if (trackHud)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}{(btn == "middle" ? "orbiting" : "dragging")}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.PulseClick(fPt, btn, 1);
-                            }
-                            outcomes.Add(InputEngine.Shared.Drag(fPt, tPt, btn, mods, dur, background, targetHwnd,
-                                trackHud ? pt => OverlayHUD.Shared.MoveCursorInstant(pt) : null));
-                            break;
-                        }
-
-                        case "scroll":
-                        {
-                            double nx = GetDoubleOpt(step, "x") ?? 500.0;
-                            double ny = GetDoubleOpt(step, "y") ?? 500.0;
-                            var pt = activeVP.ToGlobalPoint(nx, ny);
-                            int dx = GetInt(step, "dx", 0);
-                            int dy = GetInt(step, "dy", -5);
-                            var mods = GetStringArray(step, "modifiers");
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}scrolling", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.GlideCursor(pt, 80);
-                                string arrow = dy < 0 ? "↓" : (dy > 0 ? "↑" : (dx < 0 ? "←" : "→"));
-                                string pref = mods.Length > 0 ? string.Join("+", mods) + "+" : "";
-                                OverlayHUD.Shared.ShowActionToast(pt, $"{arrow} {pref}scroll", "key");
-                            }
-                            outcomes.Add(InputEngine.Shared.Scroll(pt, dx, dy, mods, background, targetHwnd));
-                            break;
-                        }
-
-                        case "type":
-                        {
-                            string? text = GetStringOpt(step, "text");
-                            if (text == null) { outcomes.Add(new StepOutcome { Op = "type", Ok = false, Backend = "error", Detail = "Missing text" }); continue; }
-                            bool replace = GetBool(step, "replace", false);
-                            string method = GetStringOpt(step, "method") ?? "auto";
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}typing", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌨ {text}", "type");
-                            }
-                            outcomes.Add(InputEngine.Shared.TypeText(text, replace, background, targetHwnd, targetPid, lastPoint, method));
-                            break;
-                        }
-
-                        case "paste":
-                        {
-                            string? text = GetStringOpt(step, "text");
-                            if (text == null) { outcomes.Add(new StepOutcome { Op = "paste", Ok = false, Backend = "error", Detail = "Missing text" }); continue; }
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}pasting", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"📋 {text}", "type");
-                            }
-                            outcomes.Add(InputEngine.Shared.PasteText(text, background, targetHwnd));
-                            break;
-                        }
-
-                        case "key":
-                        {
-                            string? keySpec = GetStringOpt(step, "key");
-                            if (string.IsNullOrEmpty(keySpec)) { outcomes.Add(new StepOutcome { Op = "key", Ok = false, Backend = "error", Detail = "Missing key" }); continue; }
-                            var mods = GetStringArray(step, "modifiers");
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                string lbl = mods.Length == 0 ? keySpec : string.Join("+", mods) + "+" + keySpec;
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}key {lbl}", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌘ {lbl}", "key");
-                            }
-                            outcomes.Add(InputEngine.Shared.PressKey(keySpec, mods, background, targetHwnd));
-                            break;
-                        }
-
-                        case "menu":
-                        {
-                            var path = GetStringArray(step, "path");
-                            if (path.Length == 0 || targetHwnd == IntPtr.Zero)
-                            {
-                                outcomes.Add(new StepOutcome { Op = "menu", Ok = false, Backend = "error", Detail = "op='menu' requires target window and non-empty 'path'" });
-                                continue;
-                            }
-                            if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
-                            {
-                                OverlayHUD.Shared.ShowWindowGlow(hud.bounds, $"{stepTag}menu", hud.appName, hud.controllingComputer, wantRecord, hud.hwnd);
-                                OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"☰ {string.Join(" › ", path)}", "key");
-                            }
-                            var (mOk, mDet) = WindowManager.Shared.InvokeMenuBar(targetHwnd, path);
-                            outcomes.Add(new StepOutcome { Op = "menu", Ok = mOk, Backend = "uia_menu", Detail = mDet });
-                            break;
-                        }
-
-                        case "wait":
-                        {
-                            int ms = Math.Clamp(GetInt(step, "ms", 250), 10, 10_000);
-                            await Task.Delay(ms);
-                            outcomes.Add(new StepOutcome { Op = "wait", Ok = true, Backend = "sleep", Detail = $"{ms}ms" });
-                            break;
-                        }
-
-                        case "focus":
-                        {
-                            var (fOk, fMsg) = WindowManager.Shared.FocusWindow(isWin ? target.Hwnd.ToInt64() : null, activeVP.AppName);
-                            outcomes.Add(new StepOutcome { Op = "focus", Ok = fOk, Backend = "win32", Detail = fMsg });
-                            break;
-                        }
-
-                        default:
-                            outcomes.Add(new StepOutcome { Op = op, Ok = false, Backend = "error", Detail = "Unsupported op" });
-                            break;
-                    }
-
-                    if (idx + 1 < totalSteps && op != "wait") await Task.Delay(30);
+                    if (!background || !includePanels || targetPid <= 0 || targetHwnd == IntPtr.Zero)
+                        return targetHwnd;
+                    var hit = WindowManager.Shared.TopmostWindowOfPid(targetPid, pt, targetHwnd, before.bounds);
+                    if (hit.hwnd != targetHwnd) lastRoutedHwnd = hit.hwnd;
+                    if (hit.isPopup) sawPopupRoute = true;
+                    return hit.hwnd;
                 }
 
-                if (savedCursor.HasValue) InputEngine.Shared.RestoreCursor(savedCursor.Value);
-
-                if (showOverlay && !aborted)
+                IntPtr ResolveKeyboardHwnd()
                 {
-                    OverlayHUD.Shared.ShowWindowGlow(hud.bounds, isDone ? "done ✓" : "thinking…", hud.appName, hud.controllingComputer, false, hud.hwnd);
+                    if (!background || !includePanels || targetPid <= 0 || targetHwnd == IntPtr.Zero)
+                        return targetHwnd;
+                    var popup = WindowManager.Shared.ActivePopupWindowOfPid(targetPid);
+                    if (popup.HasValue)
+                    {
+                        sawPopupRoute = true;
+                        return popup.Value.hwnd;
+                    }
+                    if (lastRoutedHwnd != IntPtr.Zero && NativeMethods.IsWindow(lastRoutedHwnd))
+                        return lastRoutedHwnd;
+                    return targetHwnd;
+                }
+
+                try
+                {
+                    // Arm physical mouse-move takeover kill-switch in foreground mode (ignored for our own SyntheticEventMagic events)
+                    if (!background) KillSwitch.Shared.ArmForegroundMouseAbort(true);
+
+                    for (int idx = 0; idx < totalSteps; idx++)
+                    {
+                        if (KillSwitch.Shared.IsAborted())
+                        {
+                            aborted = true;
+                            if (showOverlay) OverlayHUD.Shared.PulseAborted(KillSwitch.Shared.AbortReason() ?? "double_esc");
+                            break;
+                        }
+                        if (stepsArr[idx] is not JsonObject step) continue;
+                        string op = (GetStringOpt(step, "op") ?? "").ToLowerInvariant();
+                        string stepTag = totalSteps > 1 ? $"{idx + 1}/{totalSteps} · " : "";
+
+                        switch (op)
+                        {
+                            case "click":
+                            {
+                                double? nx = GetDoubleOpt(step, "x"), ny = GetDoubleOpt(step, "y");
+                                if (!nx.HasValue || !ny.HasValue) { outcomes.Add(new StepOutcome { Op = "click", Ok = false, Backend = "error", Detail = "Missing x/y" }); continue; }
+                                var pt = activeVP.ToGlobalPoint(nx.Value, ny.Value);
+                                lastPoint = pt;
+                                markersGlobal.Add((pt, $"{idx + 1}"));
+                                string btn = GetStringOpt(step, "button") ?? "left";
+                                int cnt = GetInt(step, "count", 1);
+                                var mods = GetStringArray(step, "modifiers");
+                                string method = GetStringOpt(step, "method") ?? "auto";
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}clicking{(wantRecord ? " ●" : "")}", wantRecord);
+                                    OverlayHUD.Shared.GlideCursor(pt, 80);
+                                    await Task.Delay(45);
+                                    OverlayHUD.Shared.PulseClick(pt, btn, cnt);
+                                }
+                                IntPtr stepHwnd = ResolvePointerHwnd(pt);
+                                var res = InputEngine.Shared.Click(pt, btn, cnt, mods, background, stepHwnd, targetPid, method);
+                                outcomes.Add(AnnotateRouted(res, stepHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "move":
+                            {
+                                double? nx = GetDoubleOpt(step, "x"), ny = GetDoubleOpt(step, "y");
+                                if (!nx.HasValue || !ny.HasValue) { outcomes.Add(new StepOutcome { Op = "move", Ok = false, Backend = "error", Detail = "Missing x/y" }); continue; }
+                                var pt = activeVP.ToGlobalPoint(nx.Value, ny.Value);
+                                lastPoint = pt;
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen) OverlayHUD.Shared.GlideCursor(pt, 100);
+                                IntPtr stepHwnd = ResolvePointerHwnd(pt);
+                                var res = InputEngine.Shared.Move(pt, background, stepHwnd);
+                                outcomes.Add(AnnotateRouted(res, stepHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "drag":
+                            {
+                                var fromArr = GetDoubleArray(step, "from");
+                                var toArr = GetDoubleArray(step, "to");
+                                if (fromArr == null || fromArr.Length != 2 || toArr == null || toArr.Length != 2)
+                                {
+                                    outcomes.Add(new StepOutcome { Op = "drag", Ok = false, Backend = "error", Detail = "Missing from/to [x,y]" });
+                                    continue;
+                                }
+                                var fPt = activeVP.ToGlobalPoint(fromArr[0], fromArr[1]);
+                                var tPt = activeVP.ToGlobalPoint(toArr[0], toArr[1]);
+                                lastPoint = tPt;
+                                markersGlobal.Add((fPt, "D1"));
+                                markersGlobal.Add((tPt, "D2"));
+                                string btn = GetStringOpt(step, "button") ?? "left";
+                                var mods = GetStringArray(step, "modifiers");
+                                int dur = GetInt(step, "duration_ms", 360);
+                                bool trackHud = showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen;
+                                if (trackHud)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}{(btn == "middle" ? "orbiting" : "dragging")}", wantRecord);
+                                    OverlayHUD.Shared.PulseClick(fPt, btn, 1);
+                                }
+                                IntPtr stepHwnd = ResolvePointerHwnd(fPt);
+                                var res = InputEngine.Shared.Drag(fPt, tPt, btn, mods, dur, background, stepHwnd,
+                                    trackHud ? pt => OverlayHUD.Shared.MoveCursorInstant(pt) : null);
+                                outcomes.Add(AnnotateRouted(res, stepHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "scroll":
+                            {
+                                double nx = GetDoubleOpt(step, "x") ?? 500.0;
+                                double ny = GetDoubleOpt(step, "y") ?? 500.0;
+                                var pt = activeVP.ToGlobalPoint(nx, ny);
+                                int dx = GetInt(step, "dx", 0);
+                                int dy = GetInt(step, "dy", -5);
+                                var mods = GetStringArray(step, "modifiers");
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}scrolling", wantRecord);
+                                    OverlayHUD.Shared.GlideCursor(pt, 80);
+                                    string arrow = dy < 0 ? "↓" : (dy > 0 ? "↑" : (dx < 0 ? "←" : "→"));
+                                    string pref = mods.Length > 0 ? string.Join("+", mods) + "+" : "";
+                                    OverlayHUD.Shared.ShowActionToast(pt, $"{arrow} {pref}scroll", "key");
+                                }
+                                IntPtr stepHwnd = ResolvePointerHwnd(pt);
+                                var res = InputEngine.Shared.Scroll(pt, dx, dy, mods, background, stepHwnd);
+                                outcomes.Add(AnnotateRouted(res, stepHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "type":
+                            {
+                                string? text = GetStringOpt(step, "text");
+                                if (text == null) { outcomes.Add(new StepOutcome { Op = "type", Ok = false, Backend = "error", Detail = "Missing text" }); continue; }
+                                bool replace = GetBool(step, "replace", false);
+                                bool forceReplace = GetBool(step, "force_replace", false);
+                                string method = GetStringOpt(step, "method") ?? "auto";
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}typing", wantRecord);
+                                    OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌨ {text}", "type");
+                                }
+                                IntPtr kbHwnd = ResolveKeyboardHwnd();
+                                var res = InputEngine.Shared.TypeText(text, replace, background, kbHwnd, targetPid, lastPoint, method, forceReplace);
+                                outcomes.Add(AnnotateRouted(res, kbHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "paste":
+                            {
+                                string? text = GetStringOpt(step, "text");
+                                if (text == null) { outcomes.Add(new StepOutcome { Op = "paste", Ok = false, Backend = "error", Detail = "Missing text" }); continue; }
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}pasting", wantRecord);
+                                    OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"📋 {text}", "type");
+                                }
+                                IntPtr kbHwnd = ResolveKeyboardHwnd();
+                                var res = InputEngine.Shared.PasteText(text, background, kbHwnd);
+                                outcomes.Add(AnnotateRouted(res, kbHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "key":
+                            {
+                                string? keySpec = GetStringOpt(step, "key");
+                                if (string.IsNullOrEmpty(keySpec)) { outcomes.Add(new StepOutcome { Op = "key", Ok = false, Backend = "error", Detail = "Missing key" }); continue; }
+                                var mods = GetStringArray(step, "modifiers");
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    string lbl = mods.Length == 0 ? keySpec : string.Join("+", mods) + "+" + keySpec;
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}key {lbl}", wantRecord);
+                                    OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"⌘ {lbl}", "key");
+                                }
+                                IntPtr kbHwnd = ResolveKeyboardHwnd();
+                                var res = InputEngine.Shared.PressKey(keySpec, mods, background, kbHwnd);
+                                outcomes.Add(AnnotateRouted(res, kbHwnd, targetHwnd));
+                                break;
+                            }
+
+                            case "menu":
+                            {
+                                var path = GetStringArray(step, "path");
+                                if (path.Length == 0 || targetHwnd == IntPtr.Zero)
+                                {
+                                    outcomes.Add(new StepOutcome { Op = "menu", Ok = false, Backend = "error", Detail = "op='menu' requires target window and non-empty 'path'" });
+                                    continue;
+                                }
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                {
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}menu", wantRecord);
+                                    OverlayHUD.Shared.ShowActionToast(lastPoint ?? winCenter, $"☰ {string.Join(" › ", path)}", "key");
+                                }
+                                var (mOk, mDet) = WindowManager.Shared.InvokeMenuBar(targetHwnd, path);
+                                outcomes.Add(new StepOutcome { Op = "menu", Ok = mOk, Backend = "uia_menu", Detail = mDet });
+                                break;
+                            }
+
+                            case "wait":
+                            {
+                                int ms = Math.Clamp(GetInt(step, "ms", 250), 10, 10_000);
+                                await Task.Delay(ms);
+                                outcomes.Add(new StepOutcome { Op = "wait", Ok = true, Backend = "sleep", Detail = $"{ms}ms" });
+                                break;
+                            }
+
+                            case "focus":
+                            {
+                                var (fOk, fMsg) = WindowManager.Shared.FocusWindow(isWin ? target.Hwnd.ToInt64() : null, before.appName);
+                                outcomes.Add(new StepOutcome { Op = "focus", Ok = fOk, Backend = "win32", Detail = fMsg });
+                                break;
+                            }
+
+                            default:
+                                outcomes.Add(new StepOutcome { Op = op, Ok = false, Backend = "error", Detail = "Unsupported op" });
+                                break;
+                        }
+
+                        if (idx + 1 < totalSteps && op != "wait")
+                        {
+                            string? nextOp = (stepsArr[idx + 1] as JsonObject)?["op"]?.GetValue<string>()?.ToLowerInvariant();
+                            int pauseMs = (op == "key" && nextOp == "key") ? 14 : (op == "click" ? 45 : 30);
+                            await Task.Delay(pauseMs);
+                        }
+                    }
+                }
+                finally
+                {
+                    KillSwitch.Shared.ArmForegroundMouseAbort(false);
+                }
+
+                string? abortReason = KillSwitch.Shared.AbortReason();
+                bool finalAborted = aborted || KillSwitch.Shared.IsAborted();
+                if (finalAborted && !aborted && showOverlay)
+                {
+                    OverlayHUD.Shared.PulseAborted(abortReason ?? "double_esc");
+                }
+
+                // Never yank the physical mouse back when the user intentionally took over control!
+                if (savedCursor.HasValue && abortReason != "mouse_move")
+                {
+                    InputEngine.Shared.RestoreCursor(savedCursor.Value);
+                }
+
+                if (showOverlay && !finalAborted)
+                {
+                    OverlayHUD.Shared.UpdateStepStatus(isDone ? "done ✓" : "thinking…", false);
                     OverlayHUD.Shared.EnsureCursorVisible(hud.bounds);
-                    OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 24.0);
+                    OverlayHUD.Shared.ScheduleFadeOut(isDone ? 0.75 : 120.0);
                 }
 
                 Bitmap postImg;
@@ -763,9 +928,9 @@ namespace VisionCUA
                 string? postApp, postTitle;
                 DiffMetrics metrics;
 
-                if (wantSettle && !aborted)
+                if (wantSettle && !finalAborted)
                 {
-                    var settled = await CaptureEngine.Shared.WaitForSettleAsync(target, beforeFP, settleTimeoutMs, 105, () => KillSwitch.Shared.IsAborted());
+                    var settled = await CaptureEngine.Shared.WaitForSettleAsync(target, beforeFP, settleTimeoutMs, 105, () => KillSwitch.Shared.IsAborted(), includePanels);
                     postImg = settled.image;
                     postBounds = settled.bounds;
                     postApp = settled.appName;
@@ -774,7 +939,7 @@ namespace VisionCUA
                 }
                 else
                 {
-                    var snap = CaptureEngine.Shared.GrabRawImage(target);
+                    var snap = CaptureEngine.Shared.GrabRawImage(target, includePanels);
                     var diff = beforeFP.DiffAgainst(snap.fp);
                     postImg = snap.image;
                     postBounds = snap.bounds;
@@ -790,6 +955,14 @@ namespace VisionCUA
                     };
                 }
 
+                var openPopup = (isWin && targetPid > 0) ? WindowManager.Shared.ActivePopupWindowOfPid(targetPid) : null;
+
+                // Restore previous focus only AFTER post-action capture AND only if no popup menu is waiting for the next click
+                if (prevFgForHint != IntPtr.Zero && !keepFocus && !openPopup.HasValue && !sawPopupRoute)
+                {
+                    NativeMethods.SetForegroundWindow(prevFgForHint);
+                }
+
                 string? videoPath = null;
                 int? videoFrames = null;
                 if (recorder != null)
@@ -803,8 +976,14 @@ namespace VisionCUA
                 {
                     bool hadZoom = activeVP.CropNorm.Left > 0.001f || activeVP.CropNorm.Top > 0.001f
                         || activeVP.CropNorm.Right < 0.999f || activeVP.CropNorm.Bottom < 0.999f;
-                    var postCrop = (keepZoom && hadZoom) ? activeVP.CropNorm : new RectangleF(0, 0, 1, 1);
-                    double[]? postZoomNums = (keepZoom && hadZoom)
+                    bool sameFrameBounds = Math.Abs(activeVP.TargetBounds.X - postBounds.X) <= 2
+                        && Math.Abs(activeVP.TargetBounds.Y - postBounds.Y) <= 2
+                        && Math.Abs(activeVP.TargetBounds.Width - postBounds.Width) <= 2
+                        && Math.Abs(activeVP.TargetBounds.Height - postBounds.Height) <= 2;
+                    bool applyKeepZoom = keepZoom && hadZoom && sameFrameBounds;
+
+                    var postCrop = applyKeepZoom ? activeVP.CropNorm : new RectangleF(0, 0, 1, 1);
+                    double[]? postZoomNums = applyKeepZoom
                         ? new double[] { postCrop.Left * 1000.0, postCrop.Top * 1000.0, postCrop.Right * 1000.0, postCrop.Bottom * 1000.0 }
                         : null;
 
@@ -829,13 +1008,20 @@ namespace VisionCUA
                         ["changed_pct"] = metrics.ChangedPct,
                         ["settled"] = metrics.Settled,
                         ["elapsed_ms"] = totalMs,
-                        ["aborted"] = aborted || KillSwitch.Shared.IsAborted(),
+                        ["aborted"] = finalAborted,
                         ["image_path"] = rendered.FilePath,
                         ["steps"] = stepsJson
                     };
+                    if (finalAborted && !string.IsNullOrEmpty(abortReason))
+                        meta["abort_reason"] = abortReason;
                     if (metrics.ChangedBBox != null)
                         meta["changed_bbox"] = new JsonArray(metrics.ChangedBBox[0], metrics.ChangedBBox[1], metrics.ChangedBBox[2], metrics.ChangedBBox[3]);
                     if (isWin) meta["window_id"] = target.Hwnd.ToInt64();
+                    if (openPopup.HasValue)
+                    {
+                        meta["popup_open"] = true;
+                        meta["popup_window_id"] = openPopup.Value.hwnd.ToInt64();
+                    }
                     if (postZoomNums != null)
                     {
                         var c = rendered.Viewport.CropNorm;

@@ -35,13 +35,18 @@ namespace VisionCUA
         public const int MK_MBUTTON = 0x0010;
 
         // Window Styles / ExStyles
+        public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
         public const uint WS_POPUP = 0x80000000;
+        public const uint WS_CHILD = 0x40000000;
         public const uint WS_EX_TOPMOST = 0x00000008;
         public const uint WS_EX_TRANSPARENT = 0x00000020;
         public const uint WS_EX_TOOLWINDOW = 0x00000080;
         public const uint WS_EX_LAYERED = 0x00080000;
         public const uint WS_EX_NOACTIVATE = 0x08000000;
+
+        // GetAncestor flags
+        public const uint GA_ROOT = 2;
 
         // Display Affinity (invisible to PrintWindow / WGC / BitBlt captures!)
         public const uint WDA_NONE = 0x00000000;
@@ -87,8 +92,9 @@ namespace VisionCUA
         public const byte AC_SRC_ALPHA = 0x01;
         public const uint ULW_ALPHA = 0x00000002;
 
-        // Low-level keyboard hook
+        // Low-level keyboard & mouse hooks
         public const int WH_KEYBOARD_LL = 13;
+        public const int WH_MOUSE_LL = 14;
         public const int VK_ESCAPE = 0x1B;
 
         // SendInput types & flags
@@ -197,8 +203,18 @@ namespace VisionCUA
             public UIntPtr dwExtraInfo;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        public delegate IntPtr LowLevelHookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -261,6 +277,9 @@ namespace VisionCUA
         public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
         public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
@@ -294,7 +313,7 @@ namespace VisionCUA
         public static extern short VkKeyScanW(char ch);
 
         [DllImport("user32.dll")]
-        public static extern IntPtr SetWindowsHookExW(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        public static extern IntPtr SetWindowsHookExW(int idHook, LowLevelHookProc lpfn, IntPtr hMod, uint dwThreadId);
 
         [DllImport("user32.dll")]
         public static extern bool UnhookWindowsHookEx(IntPtr hhk);

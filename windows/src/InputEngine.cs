@@ -12,12 +12,26 @@ namespace VisionCUA
     {
         public static readonly KillSwitch Shared = new KillSwitch();
 
+        /// <summary>Magic tag ("VCUA") stamped on VisionCUA synthetic SendInput mouse events so WH_MOUSE_LL distinguishes human mouse takeover.</summary>
+        public static readonly UIntPtr SyntheticEventMagic = new UIntPtr(0x56435541);
+
         private readonly object _lock = new object();
         private bool _started = false;
         private bool _aborted = false;
+        private string? _abortReason = null;
         private long _lastEscMs = 0;
-        private NativeMethods.LowLevelKeyboardProc? _hookProc;
-        private IntPtr _hookHandle = IntPtr.Zero;
+
+        // Foreground physical mouse-move takeover detector (mirrors macOS v0.2.9 / Codex behavior)
+        private bool _armForegroundMouseAbort = false;
+        private bool _hasLastMousePt = false;
+        private NativeMethods.POINT _lastMousePt;
+        private long _lastMouseMoveMs = 0;
+        private double _mouseAccumPx = 0.0;
+
+        private NativeMethods.LowLevelHookProc? _kbHookProc;
+        private NativeMethods.LowLevelHookProc? _mouseHookProc;
+        private IntPtr _kbHookHandle = IntPtr.Zero;
+        private IntPtr _mouseHookHandle = IntPtr.Zero;
 
         private KillSwitch() { }
 
@@ -31,10 +45,12 @@ namespace VisionCUA
 
             var t = new Thread(() =>
             {
-                _hookProc = HookCallback;
+                _kbHookProc = KbHookCallback;
+                _mouseHookProc = MouseHookCallback;
                 IntPtr hMod = NativeMethods.GetModuleHandleW(null);
-                _hookHandle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_KEYBOARD_LL, _hookProc, hMod, 0);
-                if (_hookHandle != IntPtr.Zero)
+                _kbHookHandle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_KEYBOARD_LL, _kbHookProc, hMod, 0);
+                _mouseHookHandle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _mouseHookProc, hMod, 0);
+                if (_kbHookHandle != IntPtr.Zero || _mouseHookHandle != IntPtr.Zero)
                 {
                     while (NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
                     {
@@ -48,7 +64,7 @@ namespace VisionCUA
             t.Start();
         }
 
-        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        private IntPtr KbHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && (wParam == (IntPtr)NativeMethods.WM_KEYDOWN || wParam == (IntPtr)NativeMethods.WM_SYSKEYDOWN))
             {
@@ -58,16 +74,82 @@ namespace VisionCUA
                     long now = Environment.TickCount64;
                     lock (_lock)
                     {
-                        if (now - _lastEscMs < 450) _aborted = true;
+                        if (now - _lastEscMs < 450)
+                        {
+                            _aborted = true;
+                            _abortReason = "double_esc";
+                        }
                         _lastEscMs = now;
                     }
                 }
             }
-            return NativeMethods.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return NativeMethods.CallNextHookEx(_kbHookHandle, nCode, wParam, lParam);
         }
 
-        public void Reset() { lock (_lock) { _aborted = false; } }
+        private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam == (IntPtr)NativeMethods.WM_MOUSEMOVE)
+            {
+                var ms = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                // Ignore our own synthetic SendInput pointer movements stamped with SyntheticEventMagic
+                if (ms.dwExtraInfo != SyntheticEventMagic)
+                {
+                    long now = Environment.TickCount64;
+                    lock (_lock)
+                    {
+                        if (_armForegroundMouseAbort && !_aborted)
+                        {
+                            if (!_hasLastMousePt || (now - _lastMouseMoveMs) > 600)
+                            {
+                                _lastMousePt = ms.pt;
+                                _hasLastMousePt = true;
+                                _mouseAccumPx = 0.0;
+                                _lastMouseMoveMs = now;
+                            }
+                            else
+                            {
+                                double dx = ms.pt.X - _lastMousePt.X;
+                                double dy = ms.pt.Y - _lastMousePt.Y;
+                                _mouseAccumPx += Math.Sqrt(dx * dx + dy * dy);
+                                _lastMousePt = ms.pt;
+                                _lastMouseMoveMs = now;
+                                if (_mouseAccumPx >= 48.0)
+                                {
+                                    _aborted = true;
+                                    _abortReason = "mouse_move";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return NativeMethods.CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
+        }
+
+        public void Reset()
+        {
+            lock (_lock)
+            {
+                _aborted = false;
+                _abortReason = null;
+                _armForegroundMouseAbort = false;
+                _hasLastMousePt = false;
+                _mouseAccumPx = 0.0;
+            }
+        }
+
+        public void ArmForegroundMouseAbort(bool armed)
+        {
+            lock (_lock)
+            {
+                _armForegroundMouseAbort = armed;
+                _hasLastMousePt = false;
+                _mouseAccumPx = 0.0;
+            }
+        }
+
         public bool IsAborted() { lock (_lock) { return _aborted; } }
+        public string? AbortReason() { lock (_lock) { return _abortReason; } }
     }
 
     internal sealed class InputEngine
@@ -143,10 +225,10 @@ namespace VisionCUA
 
             if (background && hwnd != IntPtr.Zero)
             {
-                // Tier 1: Silent UI Automation Invoke/Toggle/Selection (skips non-clickable Text/Image containers!)
+                // Tier 1: Silent UI Automation Invoke/Toggle/Selection (skips non-clickable containers & Qt-tricky CheckBox/ComboBox in auto mode)
                 if (btn == "left" && clicks == 1 && mods.Length == 0 && method != "event")
                 {
-                    var uia = TryBackgroundUIAClick(point, pid);
+                    var uia = TryBackgroundUIAClick(point, pid, hwnd, method);
                     if (uia != null) return uia;
                     if (method == "ax")
                         return new StepOutcome { Op = "click", Ok = false, Backend = "uia_miss", Detail = "No invokable UIA element at coordinate" };
@@ -189,7 +271,7 @@ namespace VisionCUA
             return SendForegroundClick(point, btn, clicks, mods);
         }
 
-        private static StepOutcome? TryBackgroundUIAClick(Point pt, int expectedPid)
+        private static StepOutcome? TryBackgroundUIAClick(Point pt, int expectedPid, IntPtr expectedHwnd, string method)
         {
             try
             {
@@ -197,6 +279,17 @@ namespace VisionCUA
                 var el = uia?.ElementFromPoint(new UIA.tagPOINT { x = pt.X, y = pt.Y });
                 if (uia == null || el == null) return null;
                 if (expectedPid != 0 && el.CurrentProcessId != expectedPid) return null;
+
+                // Window-ownership guard: if the element exposes a native HWND, ensure its root belongs to expectedHwnd
+                if (expectedHwnd != IntPtr.Zero)
+                {
+                    IntPtr elHwnd = el.CurrentNativeWindowHandle;
+                    if (elHwnd != IntPtr.Zero)
+                    {
+                        IntPtr elRoot = NativeMethods.GetAncestor(elHwnd, NativeMethods.GA_ROOT);
+                        if (elRoot != IntPtr.Zero && elRoot != expectedHwnd) return null;
+                    }
+                }
 
                 var skipRoles = new HashSet<int>
                 {
@@ -206,6 +299,10 @@ namespace VisionCUA
                     UIA.UIA_DataGridControlTypeId, UIA.UIA_ScrollBarControlTypeId, UIA.UIA_CustomControlTypeId
                 };
 
+                // In method="auto", Qt/custom CheckBox/RadioButton/ComboBox often flip only visual ToggleState via UIA
+                // without firing clicked() slots or opening dropdown popups — let Tier 2 win32_post handle them directly!
+                bool preferWin32ForToggles = method != "ax";
+
                 var walker = uia.ControlViewWalker;
                 UIA.IUIAutomationElement? cur = el;
                 for (int depth = 0; depth < 4 && cur != null; depth++)
@@ -213,6 +310,13 @@ namespace VisionCUA
                     int ct = cur.CurrentControlType;
                     string role = UIA.ControlTypeName(ct);
                     string name = cur.CurrentName ?? "";
+
+                    if (preferWin32ForToggles && (ct == UIA.UIA_CheckBoxControlTypeId
+                        || ct == UIA.UIA_RadioButtonControlTypeId
+                        || ct == UIA.UIA_ComboBoxControlTypeId))
+                    {
+                        return null;
+                    }
 
                     if (ct == UIA.UIA_EditControlTypeId)
                     {
@@ -267,7 +371,8 @@ namespace VisionCUA
                         dx = ax,
                         dy = ay,
                         mouseData = mouseData,
-                        dwFlags = flags | NativeMethods.MOUSEEVENTF_ABSOLUTE | NativeMethods.MOUSEEVENTF_VIRTUALDESK
+                        dwFlags = flags | NativeMethods.MOUSEEVENTF_ABSOLUTE | NativeMethods.MOUSEEVENTF_VIRTUALDESK,
+                        dwExtraInfo = KillSwitch.SyntheticEventMagic
                     }
                 }
             };
@@ -448,7 +553,50 @@ namespace VisionCUA
 
         // MARK: - Type, Paste, Key (Full Unicode / Cyrillic Safe!)
 
-        public StepOutcome TypeText(string text, bool replace, bool background, IntPtr hwnd, int pid, Point? lastPoint, string method = "auto")
+        /// <summary>
+        /// Safety guard for `type(replace: true)`: checks UIA GetFocusedElement() and returns the non-editable
+        /// control type name if the focused widget is clearly non-textual (List/Table/Group/Button/Image/etc.),
+        /// preventing blind `Ctrl+A + BackSpace` from wiping a Timeline or Media Pool in DAW/NLE apps.
+        /// Returns null when focused element is editable, supports writable ValuePattern, or UIA is opaque.
+        /// </summary>
+        private static string? NonEditableFocusedRole(int expectedPid)
+        {
+            try
+            {
+                var uia = UIA.Create();
+                var focused = uia?.GetFocusedElement();
+                if (focused == null) return null;
+                if (expectedPid != 0 && focused.CurrentProcessId != expectedPid) return null;
+
+                int ct = focused.CurrentControlType;
+                if (ct == UIA.UIA_EditControlTypeId
+                    || ct == UIA.UIA_DocumentControlTypeId
+                    || ct == UIA.UIA_ComboBoxControlTypeId
+                    || ct == UIA.UIA_WindowControlTypeId
+                    || ct == UIA.UIA_PaneControlTypeId
+                    || ct == UIA.UIA_CustomControlTypeId)
+                {
+                    return null;
+                }
+
+                if (ct != UIA.UIA_SliderControlTypeId && ct != UIA.UIA_ScrollBarControlTypeId)
+                {
+                    if (focused.GetCurrentPattern(UIA.UIA_ValuePatternId) is UIA.IUIAutomationValuePattern vp
+                        && vp.CurrentIsReadOnly == 0)
+                    {
+                        return null;
+                    }
+                }
+
+                return UIA.ControlTypeName(ct);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public StepOutcome TypeText(string text, bool replace, bool background, IntPtr hwnd, int pid, Point? lastPoint, string method = "auto", bool forceReplace = false)
         {
             if (background && method != "event")
             {
@@ -456,10 +604,27 @@ namespace VisionCUA
                 if (uia != null) return uia;
             }
 
+            if (replace && !forceReplace)
+            {
+                string? badRole = NonEditableFocusedRole(pid);
+                if (badRole != null)
+                {
+                    return new StepOutcome
+                    {
+                        Op = "type",
+                        Ok = false,
+                        Backend = "uia_guard",
+                        Detail = $"Refused replace:true — focused UIA element is non-editable '{badRole}'; click inside an editable field first or pass force_replace:true"
+                    };
+                }
+            }
+
             if (replace)
             {
                 PressKey("ctrl+a", Array.Empty<string>(), background, hwnd);
                 Thread.Sleep(18);
+                PressKey("BackSpace", Array.Empty<string>(), background, hwnd);
+                Thread.Sleep(12);
             }
 
             if (background && hwnd != IntPtr.Zero)
@@ -510,11 +675,14 @@ namespace VisionCUA
                 if (el == null) return null;
                 if (expectedPid != 0 && el.CurrentProcessId != expectedPid) return null;
 
+                int ct = el.CurrentControlType;
+                if (ct == UIA.UIA_SliderControlTypeId || ct == UIA.UIA_ScrollBarControlTypeId) return null;
+
                 if (el.GetCurrentPattern(UIA.UIA_ValuePatternId) is UIA.IUIAutomationValuePattern vp && vp.CurrentIsReadOnly == 0)
                 {
                     string nextVal = replace ? text : (vp.CurrentValue ?? "") + text;
                     vp.SetValue(nextVal);
-                    return new StepOutcome { Op = "type", Ok = true, Backend = "uia_value", Detail = $"chars={text.Length}" };
+                    return new StepOutcome { Op = "type", Ok = true, Backend = "uia_value", Detail = replace ? $"replaced chars={text.Length}" : $"chars={text.Length}" };
                 }
             }
             catch { }

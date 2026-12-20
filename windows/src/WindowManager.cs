@@ -64,12 +64,13 @@ namespace VisionCUA
             return Rectangle.Empty;
         }
 
-        /// <summary>Returns rectangles of visible normal windows strictly ABOVE `hwnd` in Z-order that intersect `bounds`.</summary>
+        /// <summary>Returns rectangles of visible normal windows from OTHER processes strictly ABOVE `hwnd` in Z-order that intersect `bounds`.</summary>
         public List<Rectangle> OccludingRects(IntPtr hwnd, Rectangle bounds)
         {
             var occluders = new List<Rectangle>();
             if (hwnd == IntPtr.Zero || bounds.Width <= 1 || bounds.Height <= 1) return occluders;
 
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid);
             IntPtr cur = NativeMethods.GetWindow(hwnd, NativeMethods.GW_HWNDPREV);
             int guard = 0;
             while (cur != IntPtr.Zero && guard++ < 512)
@@ -77,7 +78,8 @@ namespace VisionCUA
                 if (NativeMethods.IsWindowVisible(cur) && !NativeMethods.IsIconic(cur) && !IsCloaked(cur))
                 {
                     NativeMethods.GetWindowThreadProcessId(cur, out uint ownerPid);
-                    if (ownerPid != (uint)_myPid)
+                    // Never treat VisionCUA itself or same-PID floating panels/dialogs as external occluders
+                    if (ownerPid != (uint)_myPid && (targetPid == 0 || ownerPid != targetPid))
                     {
                         int ex = NativeMethods.GetWindowLongW(cur, NativeMethods.GWL_EXSTYLE);
                         bool isToolOrTransparent = (ex & (int)NativeMethods.WS_EX_TRANSPARENT) != 0
@@ -95,6 +97,159 @@ namespace VisionCUA
                 cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDPREV);
             }
             return occluders;
+        }
+
+        private static string GetWindowClassName(IntPtr hwnd)
+        {
+            var sb = new StringBuilder(128);
+            NativeMethods.GetClassNameW(hwnd, sb, sb.Capacity);
+            return sb.ToString();
+        }
+
+        private static bool IsPopupWindow(IntPtr hwnd, string cls, Rectangle bounds)
+        {
+            if (cls == "#32768" || cls == "ComboLBox") return true;
+            if (cls.Contains("QMenu", StringComparison.OrdinalIgnoreCase)
+                || cls.Contains("QPopup", StringComparison.OrdinalIgnoreCase)
+                || cls.Contains("DropDown", StringComparison.OrdinalIgnoreCase)
+                || cls.Contains("Popup", StringComparison.OrdinalIgnoreCase))
+            {
+                return bounds.Width < 1400 && bounds.Height < 1200;
+            }
+            uint style = unchecked((uint)NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_STYLE));
+            uint ex = unchecked((uint)NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_EXSTYLE));
+            bool isPopupStyle = (style & NativeMethods.WS_POPUP) != 0 && (style & NativeMethods.WS_CHILD) == 0;
+            bool isFloatingOverlay = (ex & (NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_TOPMOST)) != 0;
+            return isPopupStyle && isFloatingOverlay && bounds.Width < 1100 && bounds.Height < 1100;
+        }
+
+        /// <summary>
+        /// Returns visible same-PID floating panels, dialogs, and popup menus strictly ABOVE `targetHwnd`
+        /// that intersect `targetBounds`, ordered back-to-front for clean offscreen compositing.
+        /// </summary>
+        public List<(IntPtr hwnd, Rectangle rawRect, Rectangle extRect)> SamePidOverlayWindowsAbove(IntPtr targetHwnd, int pid, Rectangle targetBounds)
+        {
+            var list = new List<(IntPtr hwnd, Rectangle rawRect, Rectangle extRect)>();
+            if (targetHwnd == IntPtr.Zero || pid <= 0 || targetBounds.Width <= 1 || targetBounds.Height <= 1)
+                return list;
+
+            IntPtr cur = NativeMethods.GetWindow(targetHwnd, NativeMethods.GW_HWNDPREV);
+            int guard = 0;
+            while (cur != IntPtr.Zero && guard++ < 512)
+            {
+                if (NativeMethods.IsWindowVisible(cur) && !NativeMethods.IsIconic(cur) && !IsCloaked(cur))
+                {
+                    NativeMethods.GetWindowThreadProcessId(cur, out uint ownerPid);
+                    if ((int)ownerPid == pid && (int)ownerPid != _myPid)
+                    {
+                        uint ex = unchecked((uint)NativeMethods.GetWindowLongW(cur, NativeMethods.GWL_EXSTYLE));
+                        if ((ex & NativeMethods.WS_EX_TRANSPARENT) == 0)
+                        {
+                            var raw = GetRawWindowBounds(cur);
+                            var ext = GetShadowlessBounds(cur);
+                            if (ext.IsEmpty) ext = raw;
+                            if (ext.Width >= 20 && ext.Height >= 20 && ext.IntersectsWith(targetBounds))
+                            {
+                                list.Add((cur, raw, ext));
+                            }
+                        }
+                    }
+                }
+                cur = NativeMethods.GetWindow(cur, NativeMethods.GW_HWNDPREV);
+            }
+
+            // GW_HWNDPREV walked frontward; reverse so callers paint back-to-front
+            list.Reverse();
+            return list;
+        }
+
+        /// <summary>
+        /// Same-PID hit-testing: returns the frontmost visible window (floating panel, dialog, or popup menu)
+        /// owned by `pid` that contains `pt`. Prevents clicks from punching through floating panels into the main window.
+        /// </summary>
+        public (IntPtr hwnd, Rectangle bounds, bool isPopup) TopmostWindowOfPid(int pid, Point pt, IntPtr fallbackHwnd, Rectangle fallbackBounds)
+        {
+            if (pid <= 0) return (fallbackHwnd, fallbackBounds, false);
+            IntPtr hitHwnd = IntPtr.Zero;
+            Rectangle hitBounds = Rectangle.Empty;
+            bool hitPopup = false;
+
+            NativeMethods.EnumWindows((hwnd, _) =>
+            {
+                if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd) || IsCloaked(hwnd))
+                    return true;
+                NativeMethods.GetWindowThreadProcessId(hwnd, out uint ownerPid);
+                if ((int)ownerPid != pid || (int)ownerPid == _myPid) return true;
+
+                uint ex = unchecked((uint)NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_EXSTYLE));
+                if ((ex & NativeMethods.WS_EX_TRANSPARENT) != 0) return true;
+
+                var b = GetShadowlessBounds(hwnd);
+                if (b.Width < 24 || b.Height < 24) return true;
+                if (b.Contains(pt))
+                {
+                    hitHwnd = hwnd;
+                    hitBounds = b;
+                    hitPopup = IsPopupWindow(hwnd, GetWindowClassName(hwnd), b);
+                    return false; // EnumWindows iterates strictly front-to-back
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return hitHwnd != IntPtr.Zero ? (hitHwnd, hitBounds, hitPopup) : (fallbackHwnd, fallbackBounds, false);
+        }
+
+        /// <summary>
+        /// Detects an active transient popup menu / QComboBox / QMenu / Win32 menu belonging to `pid`.
+        /// </summary>
+        public (IntPtr hwnd, Rectangle bounds)? ActivePopupWindowOfPid(int pid)
+        {
+            if (pid <= 0) return null;
+            (IntPtr hwnd, Rectangle bounds)? found = null;
+
+            NativeMethods.EnumWindows((hwnd, _) =>
+            {
+                if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd) || IsCloaked(hwnd))
+                    return true;
+                NativeMethods.GetWindowThreadProcessId(hwnd, out uint ownerPid);
+                if ((int)ownerPid != pid || (int)ownerPid == _myPid) return true;
+
+                uint ex = unchecked((uint)NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_EXSTYLE));
+                if ((ex & NativeMethods.WS_EX_TRANSPARENT) != 0) return true;
+
+                var b = GetShadowlessBounds(hwnd);
+                if (b.Width < 32 || b.Height < 20) return true;
+
+                string cls = GetWindowClassName(hwnd);
+                if (IsPopupWindow(hwnd, cls, b))
+                {
+                    found = (hwnd, b);
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            return found;
+        }
+
+        /// <summary>Returns the current foreground application's process name and path (for PolicyGuard checks in screen mode).</summary>
+        public (string appName, string processPath)? ForegroundAppInfo()
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return null;
+            NativeMethods.GetWindowThreadProcessId(fg, out uint pidU);
+            if (pidU == 0) return null;
+            try
+            {
+                using var p = Process.GetProcessById((int)pidU);
+                string path = "";
+                try { path = p.MainModule?.FileName ?? ""; } catch { }
+                return (p.ProcessName, path);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public double VisibleFraction(IntPtr hwnd, Rectangle bounds)
@@ -152,7 +307,8 @@ namespace VisionCUA
                 if (!includeOffscreen && !onScreen) return true;
 
                 int ex = NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_EXSTYLE);
-                if (!includeOffscreen && (ex & (int)NativeMethods.WS_EX_TOOLWINDOW) != 0) return true;
+                bool isTool = (ex & (int)NativeMethods.WS_EX_TOOLWINDOW) != 0;
+                if (!includeOffscreen && isTool && filterLower == null) return true;
 
                 NativeMethods.GetWindowThreadProcessId(hwnd, out uint pidU);
                 int pid = (int)pidU;
@@ -165,6 +321,7 @@ namespace VisionCUA
 
                 var bounds = GetShadowlessBounds(hwnd);
                 if (bounds.Width < 80 || bounds.Height < 80) return true;
+                if (isTool && !includeOffscreen && (bounds.Width < 120 || bounds.Height < 100)) return true;
 
                 int titleLen = NativeMethods.GetWindowTextLengthW(hwnd);
                 var titleSb = new StringBuilder(Math.Max(titleLen + 2, 2));
@@ -215,7 +372,8 @@ namespace VisionCUA
                     Bounds = bounds,
                     BoundsNorm = new[] { x1, y1, x2, y2 },
                     IsOnScreen = onScreen,
-                    IsFrontmost = hwnd == fgHwnd || pidU == fgPid
+                    IsFrontmost = hwnd == fgHwnd || pidU == fgPid,
+                    IsFloating = isTool
                 };
                 if (matchedAppName) appMatchedResults.Add(info);
                 else titleOnlyResults.Add(info);
@@ -249,6 +407,7 @@ namespace VisionCUA
                 var pool = exact.Count > 0 ? exact : (appSub.Count > 0 ? appSub : candidates);
                 return pool
                     .OrderByDescending(w => w.IsOnScreen)
+                    .ThenBy(w => w.IsFloating ? 1 : 0)
                     .ThenByDescending(w => (long)w.Bounds.Width * w.Bounds.Height)
                     .FirstOrDefault();
             }

@@ -17,19 +17,25 @@ namespace VisionCUA
         public int[] BoundsNorm { get; init; } = Array.Empty<int>();
         public bool IsOnScreen { get; init; }
         public bool IsFrontmost { get; init; }
+        public bool IsFloating { get; init; }
 
-        public JsonObject ToJson() => new JsonObject
+        public JsonObject ToJson()
         {
-            ["window_id"] = WindowID,
-            ["pid"] = Pid,
-            ["app"] = AppName,
-            ["bundle_id"] = ProcessPath,
-            ["title"] = Title,
-            ["bounds_norm"] = new JsonArray(BoundsNorm[0], BoundsNorm[1], BoundsNorm[2], BoundsNorm[3]),
-            ["bounds_px"] = new JsonArray(Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height),
-            ["on_screen"] = IsOnScreen,
-            ["frontmost"] = IsFrontmost
-        };
+            var obj = new JsonObject
+            {
+                ["window_id"] = WindowID,
+                ["pid"] = Pid,
+                ["app"] = AppName,
+                ["bundle_id"] = ProcessPath,
+                ["title"] = Title,
+                ["bounds_norm"] = new JsonArray(BoundsNorm[0], BoundsNorm[1], BoundsNorm[2], BoundsNorm[3]),
+                ["bounds_px"] = new JsonArray(Bounds.X, Bounds.Y, Bounds.Width, Bounds.Height),
+                ["on_screen"] = IsOnScreen,
+                ["frontmost"] = IsFrontmost
+            };
+            if (IsFloating) obj["floating"] = true;
+            return obj;
+        }
     }
 
     internal sealed class CaptureTarget

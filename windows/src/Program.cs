@@ -29,15 +29,17 @@ namespace VisionCUA
                     var wins = WindowManager.Shared.ListWindows();
                     var report = new JsonObject
                     {
-                        ["version"] = "0.2.5",
+                        ["version"] = "0.2.9",
                         ["platform"] = "windows",
                         ["primary_display"] = new JsonArray(screen.Width, screen.Height),
                         ["window_count"] = wins.Count,
+                        ["policy"] = PolicyGuard.Shared.SummaryJson(),
                         ["features"] = new JsonObject
                         {
-                            ["background_capture"] = "PrintWindow(PW_RENDERFULLCONTENT) + DWMWA_EXTENDED_FRAME_BOUNDS",
-                            ["background_input"] = "UIAutomation + Win32 PostMessageW",
-                            ["hud"] = "Layered WDA_EXCLUDEFROMCAPTURE + Z-order Occlusion Cutout",
+                            ["background_capture"] = "PrintWindow(PW_RENDERFULLCONTENT) + DWMWA_EXTENDED_FRAME_BOUNDS + Same-PID Panel Composite",
+                            ["background_input"] = "UIAutomation (with uia_guard) + Same-PID Popup Routing + Win32 PostMessageW",
+                            ["kill_switch"] = "Double-Esc (WH_KEYBOARD_LL) + Foreground Physical Mouse Takeover (WH_MOUSE_LL)",
+                            ["hud"] = "Layered WDA_EXCLUDEFROMCAPTURE + Z-order Occlusion Cutout (120s continuous session)",
                             ["video"] = "Windows Media Foundation H.264 IMFSinkWriter"
                         }
                     };
@@ -116,7 +118,7 @@ namespace VisionCUA
             OverlayHUD.Shared.ShowWindowGlow(targetBounds, "3/4 · typing", label, true, false, targetHwnd);
             OverlayHUD.Shared.GlideCursor(p3, 240);
             await Task.Delay(300);
-            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA v2.5", "type");
+            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA v0.2.9", "type");
             await Task.Delay(950);
 
             OverlayHUD.Shared.ShowWindowGlow(targetBounds, "4/4 · recording ●", label, fullCtrl, true, targetHwnd);

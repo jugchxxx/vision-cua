@@ -340,21 +340,46 @@ namespace VisionCUA
             }
         }
 
-        public void PulseAborted()
+        /// <summary>Zero-flicker in-place step status update inside an `act` batch without re-running Z-order occlusion scans.</summary>
+        public void UpdateStepStatus(string status, bool? recording = null)
+        {
+            if (!_enabled || !_targetVisible) return;
+            lock (_stateLock)
+            {
+                if (!_active) return;
+                _status = status;
+                if (recording.HasValue) _recording = recording.Value;
+                _fadeStartMs = long.MaxValue;
+            }
+        }
+
+        /// <summary>Extends the active HUD session hold across `windows()` lookups between `look`/`act` calls.</summary>
+        public void KeepSessionAlive(double seconds = 120.0)
         {
             if (!_enabled) return;
             lock (_stateLock)
             {
-                _status = "aborted (Esc×2)";
+                if (!_active) return;
+                _fadeStartMs = _clock.ElapsedMilliseconds + (long)(seconds * 1000.0);
+            }
+        }
+
+        public void PulseAborted(string reason = "double_esc")
+        {
+            if (!_enabled) return;
+            bool isMouse = string.Equals(reason, "mouse_move", StringComparison.OrdinalIgnoreCase);
+            lock (_stateLock)
+            {
+                _status = isMouse ? "aborted (mouse)" : "aborted (Esc×2)";
                 _recording = true;
-                _toastText = "✕ Aborted";
+                _toastText = isMouse ? "✋ Mouse Takeover" : "✕ Aborted";
                 _toastColor = GoogleRed;
                 _toastStartMs = _clock.ElapsedMilliseconds;
                 _fadeStartMs = _clock.ElapsedMilliseconds + 650;
             }
         }
 
-        public void ScheduleFadeOut(double afterSeconds = 24.0)
+        public void ScheduleFadeOut(double afterSeconds = 120.0)
         {
             if (!_enabled) return;
             lock (_stateLock)
