@@ -74,7 +74,7 @@ namespace VisionCUA
                     {
                         ["protocolVersion"] = proto,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.2.9" },
+                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.3.0" },
                         ["instructions"] =
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` and `include_panels: true` by default — never moves the user's cursor or steals focus, composites floating panels/popups, and auto-routes clicks to same-PID panels). " +
