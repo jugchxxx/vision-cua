@@ -1,8 +1,8 @@
 # VisionCUA
 
-**Fast, native, background-first multimodal Computer Use MCP plugin for Google Antigravity (macOS & Windows).**
+**Fast, native, background-first multimodal Computer Use MCP plugin + Flash subagent for Google Antigravity (macOS & Windows).**
 
-Built for vision agents (**Google Antigravity**, Claude Code, Cursor, Codex, Gemini) that see the screen directly instead of wading through 50KB accessibility dumps — with **zero cursor hijacking**, **zero focus stealing**, **strictly inner-window Google 4-color volumetric HUD**, and **only 3 crisp MCP tools** (`windows`, `look`, `act`).
+Built for vision agents (**Google Antigravity**, Claude Code, Cursor, Codex, Gemini) that see the screen directly instead of wading through 50KB accessibility dumps — with **35–60ms stateless GPU capture** (`0%` idle CPU), **zero cursor hijacking**, **zero focus stealing**, **same-PID floating panel & `QMenu`/`QComboBox` auto-routing**, **negative-Y multi-monitor support**, **2-mode non-flickering inner-window Google HUD**, **app scoping policy**, and a bundled **`desktop-cua` Flash subagent** (just like Antigravity's built-in `browser`).
 
 ---
 
@@ -26,16 +26,43 @@ Built for vision agents (**Google Antigravity**, Claude Code, Cursor, Codex, Gem
 
 ## The 3 MCP Tools
 
-1. **`windows`** — List visible windows (sorted frontmost & largest first, `include_hidden: true` optional), or `launch` (in background), `focus`, or `move_resize` in `0..1000` screen coordinates.
-2. **`look`** — Capture a window (by `window_id` or `app`, even when covered) or full `screen`. Supports:
+1. **`windows`** — List visible windows & floating `NSPanel`s (sorted frontmost & largest first, enriched generic plugin panel titles, `include_hidden: true` optional), or `launch` (in background), `focus` (preserves floating panels without burying them behind the main window), or `move_resize` in `0..1000` screen coordinates.
+2. **`look`** — Capture a window (by `window_id` or `app`, even when occluded or on a negative-Y secondary display) or full `screen` in **35–60ms** via stateless `SCScreenshotManager` (`0%` idle CPU). Supports:
+   - `include_panels: true` (default) — GPU app-composite of the app's main window + floating `NSPanel`s, plugin UIs, and `QMenu`/`QComboBox` popups without overlapping Antigravity
    - `ruler: true` — subtle edge-only `0..1000` coordinate ticks (zero clutter over center UI)
    - `zoom: [x1, y1, x2, y2]` — 1:1 native-resolution crop with stateful `frame_id`
    - `ax_hints: true` — compact interactive control centers
    - `watch_seconds` (+ `audio: true` on macOS) — hardware H.264 `.mp4` clip
-3. **`act`** — Execute an ordered batch of actions in a single call, wait for visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`):
-   - Ops: `click`, `move`, `drag` (`button: left|middle|right`, `modifiers`), `scroll` (`dx, dy, modifiers`), `type`, `paste` (Unicode/Cyrillic-safe clipboard restore), `key` (`cmd+k`, `ctrl+v`, `numpad0`, `Return`, `Escape`), `menu` (`path: ["File", "Export", ...]`), `wait`, `focus`
+3. **`act`** — Execute an ordered batch of actions in a single call, wait for visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `popup_open` / `popup_window_id`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`):
+   - Ops: `click` (auto-routes clicks into same-PID floating panels & transient popups, uses `nsevent_pid` for Qt `AXCheckBox`/`QComboBox`), `move`, `drag` (`button: left|middle|right`, `modifiers`), `scroll` (`dx, dy, modifiers`), `type` (`replace: true` guarded by `ax_guard` so non-editable Timeline/Media Pool widgets are never accidentally wiped; optional `force_replace: true`), `paste` (Unicode/Cyrillic-safe clipboard restore), `key` (Carbon TIS ASCII layout-proof hotkeys under Russian/non-Latin layouts + fast rapid key batching), `menu` (`path: ["File", "Export", ...]`), `wait`, `focus`
+   - `frame_id` — accepts `frame_id` from zoomed OR `screen: true` captures combined with `window_id`/`app` (zero manual coordinate conversion)
+   - `keep_focus: true` — keeps apps with `hidesOnDeactivate` panels (e.g. DaVinci Resolve Fairlight) active across calls
    - `keep_zoom: true` — preserves zoomed crop across chained clicks inside small toolbars
    - `done: true` — smoothly fades out the continuous `thinking…` session HUD immediately when finished
+
+---
+
+## Fast Flash Subagent (`desktop-cua`)
+
+VisionCUA ships a native Antigravity subagent ([`plugin/agents/desktop-cua.md`](plugin/agents/desktop-cua.md)) modeled after Antigravity's built-in `browser` subagent:
+- Multi-step native GUI loops (3+ interactions) automatically delegate to `desktop-cua` with **`Model: "flash"`** by default — keeping main chat context clean and running visual loops at 250–350 TPS.
+- Minimal tool footprint (`read_file` + VisionCUA MCP) with inline tool signatures so the subagent acts on turn 1 with zero schema lookup overhead.
+
+---
+
+## Safety Guardrails & App Policy (`policy.json`)
+
+- **Double-Esc (`Esc×2`)** immediately aborts any running batch or recording.
+- **Foreground Mouse-Move Takeover:** moving your physical mouse (`≥ 48pt`) during a `background: false` batch immediately halts execution (`abort_reason: "mouse_move"`) without yanking the cursor back — while `background: true` leaves your physical mouse 100% free.
+- **Optional App Scoping:** drop a `~/.gemini/config/plugins/vision-cua/policy.json` (see [`plugin/policy.example.json`](plugin/policy.example.json), hot-reloaded on save with no restart) or set `VISION_CUA_ALLOW_APPS`, `VISION_CUA_DENY_APPS`, `VISION_CUA_READONLY_APPS`:
+
+```json
+{
+  "allow_apps": [],
+  "deny_apps": ["1Password", "Keychain Access", "Passwords"],
+  "readonly_apps": ["Terminal", "iTerm2"]
+}
+```
 
 ---
 
@@ -102,10 +129,10 @@ Set `VISION_CUA_NO_OVERLAY=1` in the environment to run completely headless with
 
 ```text
 vision-cua/
-├── macos/                  # Native Swift 5.10+ / macOS 14+ implementation
+├── macos/                  # Native Swift 5.10+ / macOS 14+ implementation (0% idle CPU, PolicyGuard, 2-mode HUD)
 ├── windows/                # Native C# .NET 8 / Win32 + COM UIA + Media Foundation implementation
 ├── assets/cursor.svg       # Canonical vector AGY dart cursor
-├── plugin/                 # Antigravity plugin metadata, MCP template, and AGENTS.md guide
+├── plugin/                 # Antigravity plugin bundle: plugin.json, AGENTS.md, desktop-cua.md, policy.example.json
 ├── scripts/                # One-command macOS (install.sh) and Windows (install.ps1) installers
 └── .github/workflows/      # Cross-platform CI & GitHub Release pipeline (macOS + Windows)
 ```
