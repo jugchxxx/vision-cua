@@ -34,6 +34,7 @@ Computer Use tools have privileged OS access — VisionCUA is engineered specifi
   - **OS-level `PolicyGuard` (`policy.json`):** Installed by default via `install.sh` / `install.ps1` with password managers (`1Password`, `Keychain Access`, `Passwords`, `Bitwarden`, `KeePassXC`, etc.) in `deny_apps` and shells (`Terminal`, `iTerm2`, `Warp`, `PowerShell`, `cmd`) in `readonly_apps`. Enforced inside the compiled native binary — an injected instruction on screen cannot bypass it.
   - **Sandboxed `desktop-cua` subagent:** Ships with **no shell, no file-write, and no network tools** (`read_file` + VisionCUA only) and explicit untrusted-screen-content instructions.
   - **Hardware kill-switches & live HUD:** Always-visible inner-window glow + `AGY is using <App>` banner ensure unauthorized actions cannot happen silently, while `Esc×2` and foreground physical mouse-move takeover halt execution instantly.
+- **Verifiable CI binaries:** Prebuilt release artifacts are compiled directly in public GitHub Actions CI with `SHA256SUMS.txt` and Sigstore build provenance attestations (`gh attestation verify <binary> --owner jugchxxx`), or you can build locally from source in ~6 seconds via `install.sh` / `install.ps1`.
 
 ---
 
