@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jugchxxx/vision-cua",
+  "title": "VisionCUA",
+  "description": "Control native macOS & Windows apps in the background — 35ms GPU capture, zero cursor hijack.",
+  "repository": {
+    "url": "https://github.com/jugchxxx/vision-cua",
+    "source": "github",
+    "id": "1502384614"
+  },
+  "version": "0.3.1",
+  "websiteUrl": "https://github.com/jugchxxx/vision-cua"
+}

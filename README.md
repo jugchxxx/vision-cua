@@ -164,8 +164,14 @@ vision-cua/
 ├── assets/cursor.svg       # Canonical vector AGY dart cursor
 ├── plugin/                 # Antigravity plugin bundle: plugin.json, AGENTS.md, desktop-cua.md, policy.example.json
 ├── scripts/                # One-command macOS (install.sh) and Windows (install.ps1) installers
+├── server.json             # Official MCP Registry manifest (io.github.jugchxxx/vision-cua)
+├── glama.json              # Glama MCP directory ownership manifest
 └── .github/workflows/      # Cross-platform CI & GitHub Release pipeline (macOS + Windows)
 ```
+
+## MCP Directories
+
+VisionCUA is published in the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=vision-cua) (`io.github.jugchxxx/vision-cua`) and listed on [Glama](https://glama.ai/mcp/servers/jugchxxx/vision-cua), where you can browse the server's tools, check its quality score, or inspect it online using [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## License
 
