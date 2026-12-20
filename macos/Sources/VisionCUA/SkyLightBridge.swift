@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CoreGraphics
 import ApplicationServices
 import Darwin
@@ -120,10 +121,34 @@ final class SkyLightBridge {
         }
     }
 
-    /// Makes a target window key for event delivery WITHOUT raising its Z-order or switching Spaces
-    /// (verified yabai-style _SLPSSetFrontProcessWithOptions + SLPSPostEventRecordTo 0x01/0x02 sequence).
+    private let keyLock = NSLock()
+    private var lastKeyPid: pid_t = 0
+    private var lastKeyWindowID: CGWindowID = 0
+    private var lastKeyTime: CFAbsoluteTime = 0
+
+    /// Makes a target window key for event delivery WITHOUT raising its Z-order or switching Spaces.
+    /// - Skips completely when the target app is already frontmost (it is already key; posting synthetic
+    ///   SLPS 0x01/0x02 records to a frontmost window triggers titlebar double-click Zoom!).
+    /// - Throttles repeated calls for the same (pid, windowID) within 1.5s so rapid multi-step batches
+    ///   never coalesce two 0x01/0x02 focus records into a <500ms titlebar double-click.
     @discardableResult
     func makeKeyWithoutRaise(pid: pid_t, windowID: CGWindowID) -> Bool {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            return true
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        keyLock.lock()
+        let recentlyFocused = (lastKeyPid == pid && lastKeyWindowID == windowID && (now - lastKeyTime) < 1.5)
+        if !recentlyFocused {
+            lastKeyPid = pid
+            lastKeyWindowID = windowID
+            lastKeyTime = now
+        }
+        keyLock.unlock()
+        if recentlyFocused {
+            return true
+        }
+
         guard let getPSN = getProcessForPID, let postRecord = slpsPostEventRecordTo else {
             return false
         }

@@ -2,9 +2,9 @@
 
 **Control native macOS & Windows apps in the background — without hijacking your cursor or focus (`35ms` GPU capture, `0%` idle CPU).**
 
-![VisionCUA scheduling an entire week in Apple Calendar in a single background batch without moving the system cursor](assets/demo.gif)
+![VisionCUA creating 4 color-coded events with locations, notes, and drag rescheduling in Apple Calendar in one background batch](assets/demo.gif)
 
-*One `act` batch scheduling an entire week in native Apple Calendar — notice the physical macOS cursor parked untouched at the bottom while VisionCUA's vector `AGY` cursor and inner-window Google HUD execute all 92 steps live.*
+*One `act` batch in native Apple Calendar — opening popovers, switching calendar colors via nested native menus, filling titles/locations/notes, and dragging events across days while the physical macOS cursor stays parked untouched on the left (`20:00`).*
 
 A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Flash subagent for **Google Antigravity**, Claude Code, Cursor, and Codex. Instead of wading through 50KB accessibility trees, your agent sees the target window directly, batches multi-step clicks, drags, typing, and native menu calls into a single round-trip, and verifies every action with live visual settle.
 

@@ -902,7 +902,6 @@ final class InputEngine {
             )
         }
 
-        let src = CGEventSource(stateID: .hidSystemState)
         var backendUsed = background ? "skylight_pid" : "hid_global"
         let ownerCid = (windowID ?? 0) != 0 ? SkyLightBridge.shared.windowOwnerConnectionID(for: windowID!) : 0
 
@@ -974,8 +973,10 @@ final class InputEngine {
             }
 
             var utf16 = Array(String(ch).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
                 down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
                 sendKeyEvent(down)
