@@ -256,12 +256,23 @@ final class InputEngine {
         return NSPoint(x: globalPoint.x, y: primaryH - globalPoint.y)
     }
 
-    /// Posts a window-bound `flagsChanged` event to sync/clear any stale modifier state (e.g. Cmd left stuck
-    /// in Blender/GHOST/SDL apps when the user Cmd+Tabbed away) before delivering background mouse or key events.
-    func postWindowBoundFlagsChanged(flags: CGEventFlags, pid: pid_t, windowID: CGWindowID, ownerCid: Int32) {
-        guard let fc = CGEvent(source: nil) else { return }
+    private static func modifierKeyCode(for flags: CGEventFlags) -> CGKeyCode {
+        if flags.contains(.maskCommand) { return 0x37 }     // Left Command
+        if flags.contains(.maskShift) { return 0x38 }       // Left Shift
+        if flags.contains(.maskAlternate) { return 0x3A }   // Left Option
+        if flags.contains(.maskControl) { return 0x3B }     // Left Control
+        if flags.contains(.maskSecondaryFn) { return 0x3F } // Fn / Globe
+        return 0x37
+    }
+
+    /// Posts a window-bound `flagsChanged` event with an explicit modifier keyCode (never keyCode 0,
+    /// which macOS 15+/27 misinterprets as Globe/Fn — triggering Emoji Picker or Fn+Return window tiling!).
+    func postWindowBoundFlagsChanged(flags: CGEventFlags, pid: pid_t, windowID: CGWindowID, ownerCid: Int32, keyCode: CGKeyCode? = nil) {
+        let kc = keyCode ?? Self.modifierKeyCode(for: flags)
+        guard let fc = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: !flags.isEmpty) else { return }
         fc.type = .flagsChanged
         fc.flags = flags
+        fc.setIntegerValueField(.keyboardEventKeycode, value: Int64(kc))
         fc.timestamp = SkyLightBridge.nowNanoseconds()
         if let f51 = CGEventField(rawValue: 51) { fc.setIntegerValueField(f51, value: Int64(windowID)) }
         if ownerCid != 0, let f52 = CGEventField(rawValue: 52) { fc.setIntegerValueField(f52, value: Int64(ownerCid)) }
@@ -377,8 +388,10 @@ final class InputEngine {
                     usleep(14_000)
                 }
                 let (cgMods, nsMods) = Self.parseModifierFlags(modifiers)
-                postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
-                usleep(4_000)
+                if !cgMods.isEmpty {
+                    postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+                    usleep(4_000)
+                }
                 let (downType, upType, btnNum): (NSEvent.EventType, NSEvent.EventType, Int64)
                 switch btn {
                 case "right": (downType, upType, btnNum) = (.rightMouseDown, .rightMouseUp, 1)
@@ -411,7 +424,7 @@ final class InputEngine {
                 }
                 if !cgMods.isEmpty {
                     usleep(8_000)
-                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid, keyCode: Self.modifierKeyCode(for: cgMods))
                 }
                 return StepOutcome(op: "click", ok: true, backend: "nsevent_pid", detail: "\(btn)x\(clickCount) @(\(Int(point.x)),\(Int(point.y)))")
             }
@@ -614,8 +627,10 @@ final class InputEngine {
                 _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
                 usleep(22_000)
             }
-            postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
-            usleep(6_000)
+            if !cgMods.isEmpty {
+                postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+                usleep(6_000)
+            }
 
             let (downType, dragType, upType, btnNum): (NSEvent.EventType, NSEvent.EventType, NSEvent.EventType, Int64)
             switch btn {
@@ -664,7 +679,7 @@ final class InputEngine {
             )
             if !cgMods.isEmpty {
                 usleep(8_000)
-                postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid, keyCode: Self.modifierKeyCode(for: cgMods))
             }
             // Guard against apps with Continuous Grab (like Blender 3D orbit) warping the hardware cursor from another display
             if let before = cursorBeforeDrag, let wb = windowBounds, !wb.contains(before),
@@ -758,9 +773,9 @@ final class InputEngine {
                 if !cgMods.isEmpty {
                     _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
                     usleep(14_000)
+                    postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
+                    usleep(4_000)
                 }
-                postWindowBoundFlagsChanged(flags: cgMods, pid: pid, windowID: wid, ownerCid: ownerCid)
-                usleep(4_000)
                 _ = postWindowBoundMouse(
                     type: .mouseMoved, globalPoint: point, windowBounds: windowBounds,
                     pid: pid, windowID: wid, ownerCid: ownerCid, clickCount: 0,
@@ -791,7 +806,7 @@ final class InputEngine {
 
                 if !cgMods.isEmpty {
                     usleep(8_000)
-                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                    postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid, keyCode: Self.modifierKeyCode(for: cgMods))
                 }
                 return StepOutcome(op: "scroll", ok: true, backend: "cg_window_scroll", detail: "dx=\(dx),dy=\(dy)")
             } else {
@@ -896,8 +911,6 @@ final class InputEngine {
                 _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
                 usleep(20_000)
             }
-            postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
-            usleep(6_000)
         }
 
         func sendKeyEvent(_ ev: CGEvent) {
@@ -1071,7 +1084,7 @@ final class InputEngine {
                     _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: pid, windowID: wid)
                     usleep(18_000)
                 }
-                if !alreadyKey || !baseCGFlags.isEmpty {
+                if !baseCGFlags.isEmpty {
                     self.postWindowBoundFlagsChanged(flags: baseCGFlags, pid: pid, windowID: wid, ownerCid: ownerCid)
                     usleep(5_000)
                 }
@@ -1104,7 +1117,7 @@ final class InputEngine {
                     ku.postToPid(pid)
                     if !baseCGFlags.isEmpty {
                         usleep(8_000)
-                        self.postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid)
+                        self.postWindowBoundFlagsChanged(flags: [], pid: pid, windowID: wid, ownerCid: ownerCid, keyCode: Self.modifierKeyCode(for: baseCGFlags))
                     }
                     return StepOutcome(op: "key", ok: true, backend: "nsevent_pid", detail: spec)
                 }
