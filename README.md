@@ -14,7 +14,7 @@ A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Fl
 
 | Capability | **VisionCUA** | Claude Code (Computer Use) | OpenAI Codex (Desktop) |
 |---|---|---|---|
-| **True background control** | Yes — UIA/AX + window-bound events; your physical mouse & focus stay free | No — takes over hardware cursor & foreground focus | Foreground focus required for most GUI actions |
+| **True background control** | Yes — UIA/AX + window-bound events; your physical mouse & focus stay free | No — takes over hardware cursor & foreground focus | Foreground-only in Skydive; background Sky relies on persistent `SCStream` |
 | **Multi-step batching + visual settle** | Yes — N steps + GPU frame-diff settle in 1 tool call (`~315ms` click + settle) | 1 action per turn | Per-step loops |
 | **Micro-video (`.mp4` + audio)** | Yes — hardware H.264 (`VideoToolbox` / Media Foundation) | Static screenshots only | Static screenshots only |
 | **Qt / DAW / Cyrillic / negative-Y displays** | Yes — same-PID panel & `QMenu`/`QComboBox` routing, layout-proof hotkeys, negative-Y monitors | Fragile on Qt popups & non-Latin hotkey layouts | Fails on negative-Y multi-monitor (`SCStream -3811`) |
