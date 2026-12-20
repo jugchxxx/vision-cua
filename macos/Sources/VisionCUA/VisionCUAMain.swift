@@ -51,7 +51,7 @@ struct VisionCUAMain {
         let wins = WindowManager.shared.listWindows()
 
         let report: JSONValue = .object([
-            "version": .string("0.3.0"),
+            "version": .string("0.3.1"),
             "permissions": .object([
                 "accessibility": .bool(ax),
                 "screen_recording": .bool(sr)

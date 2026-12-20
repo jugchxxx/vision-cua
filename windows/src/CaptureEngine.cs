@@ -38,6 +38,19 @@ namespace VisionCUA
             Directory.CreateDirectory(CacheDir);
         }
 
+        /// <summary>Removes all temporary frames and clips created by this MCP process on shutdown.</summary>
+        public void CleanupSessionFiles()
+        {
+            try
+            {
+                foreach (var f in new DirectoryInfo(CacheDir).GetFiles($"{_sessionPrefix}*"))
+                {
+                    try { f.Delete(); } catch { }
+                }
+            }
+            catch { }
+        }
+
         public ViewportState? GetViewport(string frameId)
         {
             lock (_lock)

@@ -440,6 +440,9 @@ namespace VisionCUA
         [DllImport("user32.dll")]
         public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint RegisterClipboardFormatW(string lpszFormat);
+
         [DllImport("kernel32.dll")]
         public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
 

@@ -704,7 +704,24 @@ namespace VisionCUA
             finally { NativeMethods.CloseClipboard(); }
         }
 
-        private static void Win32SetClipboardText(string? text)
+        private static void SetClipboardDwordMarker(uint format, int value)
+        {
+            if (format == 0) return;
+            IntPtr hMem = NativeMethods.GlobalAlloc(NativeMethods.GMEM_MOVEABLE, (UIntPtr)4);
+            if (hMem == IntPtr.Zero) return;
+            IntPtr ptr = NativeMethods.GlobalLock(hMem);
+            if (ptr == IntPtr.Zero) { NativeMethods.GlobalFree(hMem); return; }
+            try { Marshal.WriteInt32(ptr, value); }
+            finally { NativeMethods.GlobalUnlock(hMem); }
+            if (NativeMethods.SetClipboardData(format, hMem) == IntPtr.Zero)
+                NativeMethods.GlobalFree(hMem);
+        }
+
+        private static readonly uint CfExcludeMonitor = NativeMethods.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing");
+        private static readonly uint CfCanIncludeHistory = NativeMethods.RegisterClipboardFormatW("CanIncludeInClipboardHistory");
+        private static readonly uint CfCanUploadCloud = NativeMethods.RegisterClipboardFormatW("CanUploadToCloudClipboard");
+
+        private static void Win32SetClipboardText(string? text, bool transient = true)
         {
             if (!NativeMethods.OpenClipboard(IntPtr.Zero)) return;
             try
@@ -720,6 +737,15 @@ namespace VisionCUA
                 finally { NativeMethods.GlobalUnlock(hGlobal); }
                 if (NativeMethods.SetClipboardData(NativeMethods.CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
                     NativeMethods.GlobalFree(hGlobal);
+
+                // Prevent Windows Win+V Clipboard History, Microsoft Cloud Sync, and third-party clipboard monitors
+                // from recording temporary VisionCUA `paste` text.
+                if (transient)
+                {
+                    SetClipboardDwordMarker(CfExcludeMonitor, 1);
+                    SetClipboardDwordMarker(CfCanIncludeHistory, 0);
+                    SetClipboardDwordMarker(CfCanUploadCloud, 0);
+                }
             }
             finally { NativeMethods.CloseClipboard(); }
         }

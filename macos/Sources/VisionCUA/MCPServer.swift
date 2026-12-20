@@ -43,6 +43,7 @@ final class MCPServer {
             await handleMessage(data: lineData)
         }
         OverlayHUD.shared.hideImmediately()
+        CaptureEngine.shared.cleanupSessionFiles()
     }
 
     private func send(_ value: JSONValue) {
@@ -96,7 +97,7 @@ final class MCPServer {
                 ]),
                 "serverInfo": .object([
                     "name": .string("vision-cua"),
-                    "version": .string("0.3.0")
+                    "version": .string("0.3.1")
                 ]),
                 "instructions": .string(
                     "Fast multimodal macOS GUI control using normalized 0..1000 coordinates. " +

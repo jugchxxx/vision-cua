@@ -13,6 +13,11 @@ cp "$REPO_ROOT/plugin/plugin.json" "$PLUGIN_DIR/plugin.json"
 cp "$REPO_ROOT/plugin/rules/AGENTS.md" "$PLUGIN_DIR/rules/AGENTS.md"
 cp "$REPO_ROOT/plugin/agents/desktop-cua.md" "$PLUGIN_DIR/agents/desktop-cua.md"
 cp "$REPO_ROOT/plugin/policy.example.json" "$PLUGIN_DIR/policy.example.json"
+if [ ! -f "$PLUGIN_DIR/policy.json" ]; then
+  cp "$REPO_ROOT/plugin/policy.example.json" "$PLUGIN_DIR/policy.json"
+  chmod 600 "$PLUGIN_DIR/policy.json"
+  echo "Created default safety policy: $PLUGIN_DIR/policy.json (denies password managers, sets terminals read-only)"
+fi
 cp "$REPO_ROOT/assets/cursor.svg" "$PLUGIN_DIR/assets/cursor.svg"
 
 BIN_PATH="$BIN_DIR/vision-cua"

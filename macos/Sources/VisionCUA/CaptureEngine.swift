@@ -629,8 +629,16 @@ final class CaptureEngine {
     private let sessionPrefix: String = "p\(ProcessInfo.processInfo.processIdentifier)_"
 
     private init() {
-        self.cacheDir = URL(fileURLWithPath: "/tmp/vision-cua", isDirectory: true)
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        // Use OS-managed per-user private temp directory (macOS /var/folders/.../T/vision-cua)
+        // with strict owner-only 0700 permissions instead of world-readable /tmp.
+        let baseTmp = FileManager.default.temporaryDirectory
+        self.cacheDir = baseTmp.appendingPathComponent("vision-cua", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: cacheDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cacheDir.path)
 
         // Evict stale cached SCContentFilters after 60s of inactivity (0% CPU, keeps memory tiny)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -640,6 +648,18 @@ final class CaptureEngine {
         }
         timer.resume()
         self.reaperTimer = timer
+    }
+
+    /// Removes all temporary frames and clips created by this MCP process on clean shutdown.
+    func cleanupSessionFiles() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for f in files where f.lastPathComponent.hasPrefix(sessionPrefix) {
+            try? FileManager.default.removeItem(at: f)
+        }
     }
 
     private var reaperTimer: DispatchSourceTimer?
@@ -1223,6 +1243,7 @@ final class CaptureEngine {
         let fid = nextFrameID()
         let fileURL = cacheDir.appendingPathComponent("\(fid).\(ext)")
         try? (data as Data).write(to: fileURL)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         pruneCacheFiles()
 
         let vp = ViewportState(

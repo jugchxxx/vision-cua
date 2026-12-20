@@ -19,6 +19,11 @@ Copy-Item (Join-Path $RepoRoot "plugin\plugin.json") (Join-Path $PluginDir "plug
 Copy-Item (Join-Path $RepoRoot "plugin\rules\AGENTS.md") (Join-Path $PluginDir "rules\AGENTS.md") -Force
 Copy-Item (Join-Path $RepoRoot "plugin\agents\desktop-cua.md") (Join-Path $PluginDir "agents\desktop-cua.md") -Force
 Copy-Item (Join-Path $RepoRoot "plugin\policy.example.json") (Join-Path $PluginDir "policy.example.json") -Force
+$PolicyPath = Join-Path $PluginDir "policy.json"
+if (-not (Test-Path $PolicyPath)) {
+    Copy-Item (Join-Path $RepoRoot "plugin\policy.example.json") $PolicyPath -Force
+    Write-Host "Created default safety policy: $PolicyPath (denies password managers, sets terminals read-only)"
+}
 Copy-Item (Join-Path $RepoRoot "assets\cursor.svg") (Join-Path $PluginDir "assets\cursor.svg") -Force
 
 $EscapedBin = $BinPath.Replace("\", "\\")

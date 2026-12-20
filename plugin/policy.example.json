@@ -3,10 +3,21 @@
   "deny_apps": [
     "1Password",
     "Keychain Access",
-    "Passwords"
+    "Passwords",
+    "Bitwarden",
+    "KeePass",
+    "KeePassXC",
+    "Dashlane",
+    "LastPass"
   ],
   "readonly_apps": [
     "Terminal",
-    "iTerm2"
+    "iTerm2",
+    "Warp",
+    "Alacritty",
+    "WindowsTerminal",
+    "powershell",
+    "pwsh",
+    "cmd"
   ]
 }

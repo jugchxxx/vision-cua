@@ -20,19 +20,26 @@ namespace VisionCUA
         public async Task RunAsync()
         {
             using var reader = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8);
-            while (true)
+            try
             {
-                string? line = await reader.ReadLineAsync();
-                if (line == null) break;
-                line = line.Trim();
-                if (line.Length == 0) continue;
-
-                try
+                while (true)
                 {
-                    var req = JsonNode.Parse(line)?.AsObject();
-                    if (req != null) await HandleMessageAsync(req);
+                    string? line = await reader.ReadLineAsync();
+                    if (line == null) break;
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
+
+                    try
+                    {
+                        var req = JsonNode.Parse(line)?.AsObject();
+                        if (req != null) await HandleMessageAsync(req);
+                    }
+                    catch { }
                 }
-                catch { }
+            }
+            finally
+            {
+                CaptureEngine.Shared.CleanupSessionFiles();
             }
         }
 
@@ -74,7 +81,7 @@ namespace VisionCUA
                     {
                         ["protocolVersion"] = proto,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.3.0" },
+                        ["serverInfo"] = new JsonObject { ["name"] = "vision-cua", ["version"] = "0.3.1" },
                         ["instructions"] =
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` and `include_panels: true` by default — never moves the user's cursor or steals focus, composites floating panels/popups, and auto-routes clicks to same-PID panels). " +
