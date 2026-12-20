@@ -1,3 +1,7 @@
 {
-  "name": "vision-cua"
+  "name": "vision-cua",
+  "displayName": "VisionCUA",
+  "version": "0.2.9",
+  "description": "Fast, background-first multimodal desktop GUI automation MCP server and Flash subagent (`desktop-cua`) for macOS and Windows.",
+  "repository": "https://github.com/jugchxxx/vision-cua"
 }

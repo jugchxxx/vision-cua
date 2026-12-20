@@ -229,6 +229,55 @@ final class MicroVideoRecorder {
     }
 }
 
+// MARK: - Non-Blocking Timeout Helper for ScreenCaptureKit XPC Calls
+
+private final class TimeoutBox<T>: @unchecked Sendable {
+    let lock = NSLock()
+    var cont: CheckedContinuation<T, Error>?
+
+    func resume(with result: Result<T, Error>) {
+        let pending: CheckedContinuation<T, Error>? = lock.withLock {
+            let c = cont
+            cont = nil
+            return c
+        }
+        pending?.resume(with: result)
+    }
+}
+
+private struct UncheckedBox<T>: @unchecked Sendable {
+    let value: T
+}
+
+/// Runs an async ScreenCaptureKit XPC call with a hard wall-clock timeout that returns immediately
+/// even if Apple's `replayd` XPC connection stalls or drops its completion handler.
+private func runWithTimeout<T>(
+    seconds: Double,
+    label: String,
+    _ work: @escaping () async throws -> T
+) async throws -> T {
+    let box = TimeoutBox<T>()
+    let workBox = UncheckedBox(value: work)
+    return try await withCheckedThrowingContinuation { cont in
+        box.lock.withLock { box.cont = cont }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+            box.resume(with: .failure(NSError(
+                domain: "VisionCUA",
+                code: -408,
+                userInfo: [NSLocalizedDescriptionKey: "\(label) timed out after \(String(format: "%.1f", seconds))s"]
+            )))
+        }
+        Task.detached(priority: .userInitiated) {
+            do {
+                let val = try await workBox.value()
+                box.resume(with: .success(val))
+            } catch {
+                box.resume(with: .failure(error))
+            }
+        }
+    }
+}
+
 // MARK: - Hot Stream Holder (per active capture target)
 
 private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -237,6 +286,8 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
     var config: SCStreamConfiguration
     var stream: SCStream!
     let captureAudio: Bool
+    let displayFrame: CGRect?
+    let usesAppComposite: Bool
     var lastBounds: CGRect
     var cachedAppName: String?
     var cachedTitle: String?
@@ -255,7 +306,17 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
     private var startCont: CheckedContinuation<Void, Error>?
     private var earlyStopError: Error?
 
-    init(target: CaptureTarget, filter: SCContentFilter, config: SCStreamConfiguration, bounds: CGRect, appName: String?, title: String?, captureAudio: Bool) throws {
+    init(
+        target: CaptureTarget,
+        filter: SCContentFilter,
+        config: SCStreamConfiguration,
+        bounds: CGRect,
+        appName: String?,
+        title: String?,
+        captureAudio: Bool,
+        displayFrame: CGRect? = nil,
+        usesAppComposite: Bool = false
+    ) throws {
         self.target = target
         self.filter = filter
         self.config = config
@@ -263,6 +324,8 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
         self.cachedAppName = appName
         self.cachedTitle = title
         self.captureAudio = captureAudio
+        self.displayFrame = displayFrame
+        self.usesAppComposite = usesAppComposite
         super.init()
         self.stream = SCStream(filter: filter, configuration: config, delegate: self)
         try self.stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: streamQueue)
@@ -282,12 +345,17 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
         pending?.resume(throwing: error)
     }
 
-    func updateConfigIfResized(bounds: CGRect, newConfig: SCStreamConfiguration) async {
+    func updateConfigIfChanged(bounds: CGRect, newConfig: SCStreamConfiguration) async {
         let resized = abs(bounds.width - lastBounds.width) > 1.5 || abs(bounds.height - lastBounds.height) > 1.5
+        let moved = usesAppComposite && (abs(bounds.minX - lastBounds.minX) > 1.5 || abs(bounds.minY - lastBounds.minY) > 1.5)
         lastBounds = bounds
-        if resized {
+        if resized || moved {
             self.config = newConfig
-            try? await stream.updateConfiguration(newConfig)
+            let s = self.stream!
+            let cfg = newConfig
+            _ = try? await runWithTimeout(seconds: 1.2, label: "SCStream.updateConfiguration") {
+                try await s.updateConfiguration(cfg)
+            }
         }
     }
 
@@ -343,7 +411,10 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
             return false
         }
         if alreadyStopped { return }
-        try? await stream.stopCapture()
+        let s = self.stream!
+        _ = try? await runWithTimeout(seconds: 1.0, label: "SCStream.stopCapture") {
+            try await s.stopCapture()
+        }
     }
 
     var isActive: Bool {
@@ -437,6 +508,103 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
     }
 }
 
+// MARK: - Lightweight Cached Capture Target (Zero Persistent SCStream -> 34ms shots & 0% idle CPU!)
+
+private final class CachedTargetSession: @unchecked Sendable {
+    let target: CaptureTarget
+    let filter: SCContentFilter
+    var config: SCStreamConfiguration
+    let displayFrame: CGRect?
+    let usesAppComposite: Bool
+    var lastBounds: CGRect
+    var cachedAppName: String?
+    var cachedTitle: String?
+
+    private let lock = NSLock()
+    private var latestImage: CGImage?
+    private var latestFingerprint: FrameFingerprint?
+    private var latestTimestamp: CFAbsoluteTime = 0
+    private var lastUsedAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+
+    init(
+        target: CaptureTarget,
+        filter: SCContentFilter,
+        config: SCStreamConfiguration,
+        bounds: CGRect,
+        appName: String?,
+        title: String?,
+        displayFrame: CGRect?,
+        usesAppComposite: Bool
+    ) {
+        self.target = target
+        self.filter = filter
+        self.config = config
+        self.lastBounds = bounds
+        self.cachedAppName = appName
+        self.cachedTitle = title
+        self.displayFrame = displayFrame
+        self.usesAppComposite = usesAppComposite
+    }
+
+    func touch() {
+        lock.withLock { lastUsedAt = CFAbsoluteTimeGetCurrent() }
+    }
+
+    func idleSeconds() -> Double {
+        lock.withLock { CFAbsoluteTimeGetCurrent() - lastUsedAt }
+    }
+
+    func snapshot() -> (image: CGImage?, fp: FrameFingerprint?, ts: CFAbsoluteTime) {
+        lock.withLock {
+            lastUsedAt = CFAbsoluteTimeGetCurrent()
+            return (latestImage, latestFingerprint, latestTimestamp)
+        }
+    }
+
+    func store(image: CGImage, fp: FrameFingerprint) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.withLock {
+            latestImage = image
+            latestFingerprint = fp
+            latestTimestamp = now
+            lastUsedAt = now
+        }
+    }
+}
+
+/// Active recording handle (either pure 15 FPS SCScreenshotManager frame pump or short-lived audio SCStream).
+final class ActiveRecordingHandle: @unchecked Sendable {
+    let recorder: MicroVideoRecorder
+    let startWall: CFAbsoluteTime
+    fileprivate var audioStream: HotStreamSession?
+    private var pumpTask: Task<Void, Never>?
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(recorder: MicroVideoRecorder, startWall: CFAbsoluteTime) {
+        self.recorder = recorder
+        self.startWall = startWall
+    }
+
+    func setPumpTask(_ task: Task<Void, Never>) {
+        lock.withLock { pumpTask = task }
+    }
+
+    func cancelPump() {
+        let t: Task<Void, Never>? = lock.withLock {
+            stopped = true
+            let task = pumpTask
+            pumpTask = nil
+            return task
+        }
+        t?.cancel()
+    }
+
+    var isStopped: Bool {
+        lock.withLock { stopped }
+    }
+}
+
 // MARK: - Capture Engine
 
 struct RenderedFrame {
@@ -452,7 +620,8 @@ final class CaptureEngine {
 
     let cacheDir: URL
     private let lock = NSLock()
-    private var hotSessions: [String: HotStreamSession] = [:]
+    private var targetSessions: [String: CachedTargetSession] = [:]
+    private var activeRecordings: [ObjectIdentifier: ActiveRecordingHandle] = [:]
     private var viewports: [String: ViewportState] = [:]
     private var viewportOrder: [String] = []
     private var frameCounter: Int = 0
@@ -463,11 +632,11 @@ final class CaptureEngine {
         self.cacheDir = URL(fileURLWithPath: "/tmp/vision-cua", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
-        // Periodic cleanup of idle SCStreams so GPU stays at 0% when unused
+        // Evict stale cached SCContentFilters after 60s of inactivity (0% CPU, keeps memory tiny)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.schedule(deadline: .now() + 20, repeating: 20)
         timer.setEventHandler { [weak self] in
-            Task { await self?.reapIdleStreams() }
+            self?.reapIdleTargets()
         }
         timer.resume()
         self.reaperTimer = timer
@@ -475,17 +644,41 @@ final class CaptureEngine {
 
     private var reaperTimer: DispatchSourceTimer?
 
-    private func reapIdleStreams() async {
-        let stale: [String: HotStreamSession] = lock.withLock {
-            let found = hotSessions.filter { $0.value.idleSeconds() > 45.0 }
-            for (k, _) in found {
-                hotSessions.removeValue(forKey: k)
+    private func reapIdleTargets() {
+        lock.withLock {
+            let staleKeys = targetSessions.filter { $0.value.idleSeconds() > 60.0 }.map { $0.key }
+            for k in staleKeys {
+                targetSessions.removeValue(forKey: k)
             }
-            return found
         }
+    }
 
-        for (_, session) in stale {
-            await session.stop()
+    /// Immediately releases all cached capture targets and any active recording stream (called on `done: true`).
+    func stopAllStreams() async {
+        let recs: [ActiveRecordingHandle] = lock.withLock {
+            targetSessions.removeAll()
+            let list = Array(activeRecordings.values)
+            activeRecordings.removeAll()
+            return list
+        }
+        for r in recs {
+            r.cancelPump()
+            if let s = r.audioStream {
+                s.attachRecorder(nil)
+                await s.stop()
+            }
+        }
+    }
+
+    private func evictTarget(forKey key: String) {
+        lock.withLock {
+            _ = targetSessions.removeValue(forKey: key)
+        }
+    }
+
+    private func safeCaptureImage(filter: SCContentFilter, config: SCStreamConfiguration, timeout: Double = 2.8) async throws -> CGImage {
+        return try await runWithTimeout(seconds: timeout, label: "SCScreenshotManager.captureImage") {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
     }
 
@@ -521,8 +714,20 @@ final class CaptureEngine {
     }
 
     /// Resolves SCContentFilter + logical bounds for a display or specific background window.
-    private func resolveFilter(target: CaptureTarget) async throws -> (filter: SCContentFilter, bounds: CGRect, appName: String?, title: String?) {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    /// When `includePanels == true` on an on-screen `layer == 0` window that fits on one display, uses an app-scoped
+    /// GPU composite filter (`SCContentFilter(display:including:[scApp],exceptingWindows:[])` + `sourceRect`) so
+    /// floating NSPanels, Fairlight plugin UIs, popovers, and context menus appear cleanly WITHOUT overlapping apps!
+    private func resolveFilter(target: CaptureTarget) async throws -> (
+        filter: SCContentFilter,
+        bounds: CGRect,
+        appName: String?,
+        title: String?,
+        displayFrame: CGRect?,
+        usesAppComposite: Bool
+    ) {
+        let content = try await runWithTimeout(seconds: 2.8, label: "SCShareableContent") {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        }
 
         switch target {
         case .display(let displayID):
@@ -533,14 +738,37 @@ final class CaptureEngine {
             let myPID = ProcessInfo.processInfo.processIdentifier
             let ownOverlayWins = content.windows.filter { $0.owningApplication?.processID == myPID }
             let filter = SCContentFilter(display: scDisplay, excludingWindows: ownOverlayWins)
-            return (filter, scDisplay.frame, "Screen", nil)
+            return (filter, scDisplay.frame, "Screen", nil, scDisplay.frame, false)
 
-        case .window(let wid, _):
+        case .window(let wid, let pid, let includePanels):
             guard let scWin = content.windows.first(where: { $0.windowID == wid }) else {
                 throw NSError(domain: "VisionCUA", code: 404, userInfo: [NSLocalizedDescriptionKey: "Window \(wid) not found in ScreenCaptureKit"])
             }
+            let winFrame = scWin.frame
+            if includePanels,
+               scWin.isOnScreen,
+               scWin.windowLayer >= 0 && scWin.windowLayer <= 10,
+               let scApp = content.applications.first(where: { $0.processID == pid }) {
+                var bestDisp: SCDisplay? = nil
+                var bestArea: CGFloat = 0
+                for d in content.displays {
+                    let inter = d.frame.intersection(winFrame)
+                    if !inter.isNull && !inter.isEmpty {
+                        let area = inter.width * inter.height
+                        if area > bestArea {
+                            bestArea = area
+                            bestDisp = d
+                        }
+                    }
+                }
+                let winArea = max(winFrame.width * winFrame.height, 1.0)
+                if let disp = bestDisp, (bestArea / winArea) >= 0.96 {
+                    let filter = SCContentFilter(display: disp, including: [scApp], exceptingWindows: [])
+                    return (filter, winFrame, scWin.owningApplication?.applicationName, scWin.title, disp.frame, true)
+                }
+            }
             let filter = SCContentFilter(desktopIndependentWindow: scWin)
-            return (filter, scWin.frame, scWin.owningApplication?.applicationName, scWin.title)
+            return (filter, winFrame, scWin.owningApplication?.applicationName, scWin.title, nil, false)
         }
     }
 
@@ -559,7 +787,13 @@ final class CaptureEngine {
         return NSScreen.main?.backingScaleFactor ?? 2.0
     }
 
-    private func makeStreamConfig(bounds: CGRect, isDisplay: Bool, captureAudio: Bool) -> SCStreamConfiguration {
+    private func makeStreamConfig(
+        bounds: CGRect,
+        isDisplay: Bool,
+        displayFrame: CGRect? = nil,
+        usesAppComposite: Bool = false,
+        captureAudio: Bool
+    ) -> SCStreamConfiguration {
         let scale = backingScale(for: bounds)
         let rawW = max(64.0, bounds.width * scale)
         let rawH = max(64.0, bounds.height * scale)
@@ -571,7 +805,14 @@ final class CaptureEngine {
         cfg.height = max(64, Int((rawH * capScale).rounded()))
         cfg.scalesToFit = true
         cfg.showsCursor = isDisplay
-        if !isDisplay {
+        if usesAppComposite, let df = displayFrame {
+            // Crop display-scoped app composite precisely to the target window's display-relative rect
+            let sx = max(0.0, bounds.minX - df.minX)
+            let sy = max(0.0, bounds.minY - df.minY)
+            let sw = max(1.0, min(bounds.width, df.width - sx))
+            let sh = max(1.0, min(bounds.height, df.height - sy))
+            cfg.sourceRect = CGRect(x: sx, y: sy, width: sw, height: sh)
+        } else if !isDisplay {
             // Strip macOS drop-shadow padding so 0..1000 maps pixel-exact to window bounds
             cfg.ignoreShadowsSingleWindow = true
         }
@@ -591,110 +832,128 @@ final class CaptureEngine {
         if Self.traceEnabled { fputs("[CaptureEngine] \(msg)\n", stderr); fflush(stderr) }
     }
 
-    /// Gets or creates a hot SCStream for the target (fast-path skips SCShareableContent on cache hit!).
-    private func ensureHotStream(target: CaptureTarget, captureAudio: Bool = false) async throws -> (session: HotStreamSession, bounds: CGRect, appName: String?, title: String?) {
-        let key = target.cacheKey + (captureAudio ? "_aud" : "")
+    /// Gets or resolves a cached `SCContentFilter` + `SCStreamConfiguration` without spawning any persistent `SCStream`.
+    /// Cache hits skip `SCShareableContent` completely (~0.3ms Quartz bounds check + ~34ms `SCScreenshotManager` readback, 0% idle CPU!).
+    private func ensureTargetSession(target: CaptureTarget) async throws -> (session: CachedTargetSession, bounds: CGRect, appName: String?, title: String?) {
+        let key = target.cacheKey
         let isDisplay: Bool
         if case .display = target { isDisplay = true } else { isDisplay = false }
-        trace("ensureHotStream key=\(key)")
+        trace("ensureTargetSession key=\(key)")
 
-        let existing: HotStreamSession? = lock.withLock { hotSessions[key] }
+        let existing: CachedTargetSession? = lock.withLock { targetSessions[key] }
         if let existing = existing {
             existing.touch()
-            // Refresh live bounds in ~0.3ms via Quartz instead of 65ms SCShareableContent
             var liveBounds = existing.lastBounds
             var liveApp = existing.cachedAppName
             var liveTitle = existing.cachedTitle
-            if case .window(let wid, _) = target, let win = WindowManager.shared.findWindow(windowID: wid, app: nil) {
-                liveBounds = win.bounds
-                liveApp = win.appName
-                liveTitle = win.title
-                existing.cachedAppName = liveApp
-                existing.cachedTitle = liveTitle
-                let newCfg = makeStreamConfig(bounds: liveBounds, isDisplay: false, captureAudio: captureAudio)
-                await existing.updateConfigIfResized(bounds: liveBounds, newConfig: newCfg)
+            var needsRecreate = false
+            if case .window(let wid, _, _) = target {
+                if let win = WindowManager.shared.findWindow(windowID: wid, app: nil) {
+                    liveBounds = win.bounds
+                    liveApp = win.appName
+                    liveTitle = win.title
+                    existing.cachedAppName = liveApp
+                    existing.cachedTitle = liveTitle
+                    if existing.usesAppComposite {
+                        if !win.isOnScreen {
+                            needsRecreate = true
+                        } else if let df = existing.displayFrame {
+                            let inter = df.intersection(liveBounds)
+                            let winArea = max(liveBounds.width * liveBounds.height, 1.0)
+                            if inter.isNull || (inter.width * inter.height) / winArea < 0.96 {
+                                needsRecreate = true
+                            }
+                        }
+                    }
+                    if !needsRecreate {
+                        let resized = abs(liveBounds.width - existing.lastBounds.width) > 1.5
+                            || abs(liveBounds.height - existing.lastBounds.height) > 1.5
+                        let moved = existing.usesAppComposite && (
+                            abs(liveBounds.minX - existing.lastBounds.minX) > 1.5
+                                || abs(liveBounds.minY - existing.lastBounds.minY) > 1.5
+                        )
+                        existing.lastBounds = liveBounds
+                        if resized || moved {
+                            existing.config = makeStreamConfig(
+                                bounds: liveBounds,
+                                isDisplay: false,
+                                displayFrame: existing.displayFrame,
+                                usesAppComposite: existing.usesAppComposite,
+                                captureAudio: false
+                            )
+                        }
+                    }
+                } else {
+                    needsRecreate = true
+                }
             }
-            trace("ensureHotStream cache hit!")
-            return (existing, liveBounds, liveApp, liveTitle)
+            if needsRecreate {
+                trace("ensureTargetSession recreating due to window move/offscreen")
+                evictTarget(forKey: key)
+            } else {
+                trace("ensureTargetSession cache hit!")
+                return (existing, liveBounds, liveApp, liveTitle)
+            }
         }
 
         trace("calling resolveFilter...")
         let resolved = try await resolveFilter(target: target)
-        trace("resolveFilter done bounds=\(resolved.bounds)")
+        trace("resolveFilter done bounds=\(resolved.bounds) appComposite=\(resolved.usesAppComposite)")
 
-        // Stop any conflicting non-audio/audio stream for the same target
-        let altKey = target.cacheKey + (captureAudio ? "" : "_aud")
-        let alt: HotStreamSession? = lock.withLock { hotSessions.removeValue(forKey: altKey) }
-        if let alt = alt {
-            await alt.stop()
-        }
-
-        let cfg = makeStreamConfig(bounds: resolved.bounds, isDisplay: isDisplay, captureAudio: captureAudio)
-        trace("cfg=\(cfg.width)x\(cfg.height) ignoreShadows=\(cfg.ignoreShadowsSingleWindow)")
-        let session = try HotStreamSession(
+        let cfg = makeStreamConfig(
+            bounds: resolved.bounds,
+            isDisplay: isDisplay,
+            displayFrame: resolved.displayFrame,
+            usesAppComposite: resolved.usesAppComposite,
+            captureAudio: false
+        )
+        let session = CachedTargetSession(
             target: target,
             filter: resolved.filter,
             config: cfg,
             bounds: resolved.bounds,
             appName: resolved.appName,
             title: resolved.title,
-            captureAudio: captureAudio
+            displayFrame: resolved.displayFrame,
+            usesAppComposite: resolved.usesAppComposite
         )
-        trace("starting SCStream...")
-        do {
-            try await session.start()
-            trace("SCStream started!")
-            lock.withLock {
-                hotSessions[key] = session
-            }
-        } catch {
-            // Graceful fallback: keep session uncached so SCScreenshotManager still serves frames cleanly!
-            trace("SCStream start failed (\(error.localizedDescription)); using SCScreenshotManager fallback")
+        lock.withLock {
+            targetSessions[key] = session
         }
-
         return (session, resolved.bounds, resolved.appName, resolved.title)
     }
 
-    /// Grabs a fresh CGImage from the hot stream (or fast SCScreenshotManager readback if static/cold).
+    /// Grabs a fresh CGImage in ~34ms via pure `SCScreenshotManager.captureImage` (no persistent SCStream, 0% idle CPU, auto-retry on stale filter).
     func grabRawImage(target: CaptureTarget, forceFresh: Bool = false) async throws -> (image: CGImage, fp: FrameFingerprint, bounds: CGRect, appName: String?, title: String?) {
-        let (session, bounds, appName, title) = try await ensureHotStream(target: target, captureAudio: false)
+        let (session, bounds, appName, title) = try await ensureTargetSession(target: target)
         let snap = session.snapshot()
 
         if !forceFresh, let img = snap.image, let fp = snap.fp, (CFAbsoluteTimeGetCurrent() - snap.ts) < 0.25 {
             return (img, fp, bounds, appName, title)
         }
 
-        // Wait briefly for SCStream's next frame if just started and active
-        if snap.image == nil && session.isActive {
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.18
-            while CFAbsoluteTimeGetCurrent() < deadline {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-                let s = session.snapshot()
-                if let img = s.image, let fp = s.fp {
-                    return (img, fp, bounds, appName, title)
-                }
-            }
+        do {
+            let freshImg = try await safeCaptureImage(filter: session.filter, config: session.config, timeout: 2.8)
+            let freshFP = FrameFingerprint.from(image: freshImg)
+            session.store(image: freshImg, fp: freshFP)
+            return (freshImg, freshFP, bounds, appName, title)
+        } catch {
+            trace("safeCaptureImage failed (\(error.localizedDescription)); evicting filter and retrying once")
+            evictTarget(forKey: target.cacheKey)
+            let (retrySession, retryBounds, retryApp, retryTitle) = try await ensureTargetSession(target: target)
+            let retryImg = try await safeCaptureImage(filter: retrySession.filter, config: retrySession.config, timeout: 2.8)
+            let retryFP = FrameFingerprint.from(image: retryImg)
+            retrySession.store(image: retryImg, fp: retryFP)
+            return (retryImg, retryFP, retryBounds, retryApp, retryTitle)
         }
-
-        // Force compositor readback via SCScreenshotManager (works even on completely static occluded windows!)
-        let freshImg = try await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config)
-        session.seedExternalImage(freshImg)
-        let freshFP = FrameFingerprint.from(image: freshImg)
-        return (freshImg, freshFP, bounds, appName, title)
     }
 
-    /// Starts an optional background MicroVideoRecorder attached to the target's hot SCStream.
-    func startRecording(target: CaptureTarget, audio: Bool = false) async throws -> (recorder: MicroVideoRecorder, sessionKey: String, startWall: CFAbsoluteTime) {
-        let (session, bounds, _, _) = try await ensureHotStream(target: target, captureAudio: audio)
-        // Seed at least one frame so width/height & first frame are guaranteed
-        let snap = session.snapshot()
-        let seedImg: CGImage
-        if let existing = snap.image {
-            seedImg = existing
-        } else {
-            seedImg = try await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config)
-            session.seedExternalImage(seedImg)
-        }
+    /// Starts micro-video recording. Uses a pure 15 FPS `SCScreenshotManager` pump when `audio == false` (never triggers
+    /// macOS `SCStream` -3805 bugs!), and spins up a short-lived `SCStream` ONLY when `audio == true` (with silent fallback).
+    func startRecording(target: CaptureTarget, audio: Bool = false) async throws -> ActiveRecordingHandle {
+        let (session, bounds, appName, title) = try await ensureTargetSession(target: target)
+        let seedImg = try await safeCaptureImage(filter: session.filter, config: session.config, timeout: 2.8)
+        session.store(image: seedImg, fp: FrameFingerprint.from(image: seedImg))
 
         let clipID = nextClipID()
         let url = cacheDir.appendingPathComponent("\(clipID).mp4")
@@ -705,27 +964,86 @@ final class CaptureEngine {
             captureAudio: audio
         )
         let startWall = CFAbsoluteTimeGetCurrent()
-        session.attachRecorder(rec, startWall: startWall)
-        let key = target.cacheKey + (audio ? "_aud" : "")
-        _ = bounds
-        return (rec, key, startWall)
-    }
+        rec.appendCGImage(seedImg, ptsSeconds: 0.0)
+        let handle = ActiveRecordingHandle(recorder: rec, startWall: startWall)
 
-    func stopRecording(recorder: MicroVideoRecorder, target: CaptureTarget, audio: Bool = false, startWall: CFAbsoluteTime) async -> (url: URL, frameCount: Int)? {
-        let key = target.cacheKey + (audio ? "_aud" : "")
-        let session: HotStreamSession? = lock.withLock { hotSessions[key] }
-
-        // Ensure a closing frame is written even if the window was static
-        if let session = session {
-            if let fresh = try? await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config) {
-                recorder.appendCGImage(fresh, ptsSeconds: max(0.05, CFAbsoluteTimeGetCurrent() - startWall))
+        var startedAudioStream = false
+        if audio {
+            let isDisplay: Bool
+            if case .display = target { isDisplay = true } else { isDisplay = false }
+            let audCfg = makeStreamConfig(
+                bounds: bounds,
+                isDisplay: isDisplay,
+                displayFrame: session.displayFrame,
+                usesAppComposite: session.usesAppComposite,
+                captureAudio: true
+            )
+            if let hot = try? HotStreamSession(
+                target: target,
+                filter: session.filter,
+                config: audCfg,
+                bounds: bounds,
+                appName: appName,
+                title: title,
+                captureAudio: true,
+                displayFrame: session.displayFrame,
+                usesAppComposite: session.usesAppComposite
+            ) {
+                do {
+                    try await hot.start()
+                    hot.attachRecorder(rec, startWall: startWall)
+                    handle.audioStream = hot
+                    startedAudioStream = true
+                } catch {
+                    await hot.stop()
+                    trace("Audio SCStream failed (\(error.localizedDescription)); falling back to video-only screenshot pump")
+                }
             }
-            session.attachRecorder(nil)
         }
-        return await recorder.finish()
+
+        if !startedAudioStream {
+            let filter = session.filter
+            let cfg = session.config
+            let pump = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self = self else { return }
+                while !Task.isCancelled && !handle.isStopped {
+                    try? await Task.sleep(nanoseconds: 55_000_000)
+                    if Task.isCancelled || handle.isStopped { break }
+                    if let img = try? await self.safeCaptureImage(filter: filter, config: cfg, timeout: 1.0) {
+                        rec.appendCGImage(img, ptsSeconds: max(0.02, CFAbsoluteTimeGetCurrent() - startWall))
+                    }
+                }
+            }
+            handle.setPumpTask(pump)
+        }
+
+        lock.withLock {
+            activeRecordings[ObjectIdentifier(handle)] = handle
+        }
+        return handle
     }
 
-    /// Smart visual settle: watches live frames until UI reacts and stabilizes (or times out).
+    func stopRecording(handle: ActiveRecordingHandle, target: CaptureTarget) async -> (url: URL, frameCount: Int)? {
+        lock.withLock {
+            _ = activeRecordings.removeValue(forKey: ObjectIdentifier(handle))
+        }
+        handle.cancelPump()
+        if let hot = handle.audioStream {
+            hot.attachRecorder(nil)
+            await hot.stop()
+            handle.audioStream = nil
+        }
+
+        // Write a closing frame so short/static clips always capture the final UI state
+        if let session: CachedTargetSession = lock.withLock({ targetSessions[target.cacheKey] }) {
+            if let fresh = try? await safeCaptureImage(filter: session.filter, config: session.config, timeout: 1.2) {
+                handle.recorder.appendCGImage(fresh, ptsSeconds: max(0.05, CFAbsoluteTimeGetCurrent() - handle.startWall))
+            }
+        }
+        return await handle.recorder.finish()
+    }
+
+    /// Smart visual settle: polls pure ~34ms `SCScreenshotManager` frames until UI reacts and stabilizes (or times out).
     func waitForSettle(
         target: CaptureTarget,
         beforeFP: FrameFingerprint,
@@ -735,57 +1053,27 @@ final class CaptureEngine {
     ) async throws -> (image: CGImage, metrics: DiffMetrics, bounds: CGRect, appName: String?, title: String?) {
         let t0 = CFAbsoluteTimeGetCurrent()
         let timeoutSec = max(0.12, Double(timeoutMs) / 1000.0)
-        let reactDeadline = t0 + min(0.38, timeoutSec)
+        let reactDeadline = t0 + min(0.42, timeoutSec)
         let hardDeadline = t0 + timeoutSec
         let stableSec = Double(max(50, stableMs)) / 1000.0
 
-        let (session, bounds, appName, title) = try await ensureHotStream(target: target, captureAudio: false)
+        let (session, bounds, appName, title) = try await ensureTargetSession(target: target)
 
-        let initSnap = session.snapshot()
-        var lastSeenSeq = initSnap.seq
-        var prevFP = initSnap.fp ?? beforeFP
-        var bestImg = initSnap.image
+        var prevFP = beforeFP
+        var bestImg: CGImage? = nil
         var bestDiff = (pct: 0.0, bboxNorm: [Int]?.none)
         var sawChange = false
         var stableSince: CFAbsoluteTime? = nil
-        var lastForcedCheck = t0
-
-        // Check immediately whether frames arriving DURING the batch already changed the UI!
-        if let initFP = initSnap.fp {
-            let immediateDiff = beforeFP.diff(against: initFP)
-            if immediateDiff.pct > 0.15 {
-                sawChange = true
-                bestDiff = immediateDiff
-                stableSince = t0
-            }
-        }
 
         while CFAbsoluteTimeGetCurrent() < hardDeadline {
             if abortCheck() { break }
-            try? await Task.sleep(nanoseconds: 22_000_000)
 
-            let now = CFAbsoluteTimeGetCurrent()
-            let snap = session.snapshot()
-            var currentImg: CGImage? = nil
-            var currentFP: FrameFingerprint? = nil
-
-            if snap.seq != lastSeenSeq, let img = snap.image, let fp = snap.fp {
-                lastSeenSeq = snap.seq
-                currentImg = img
-                currentFP = fp
-            } else if !sawChange && (now - lastForcedCheck) >= 0.11 {
-                // Safety compositor readback only while waiting for initial reaction
-                lastForcedCheck = now
-                if let img = try? await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config) {
-                    session.seedExternalImage(img)
-                    lastSeenSeq = session.snapshot().seq
-                    currentImg = img
-                    currentFP = FrameFingerprint.from(image: img)
-                }
-            }
-
-            if let img = currentImg, let fp = currentFP {
+            if let img = try? await safeCaptureImage(filter: session.filter, config: session.config, timeout: 1.5) {
+                let fp = FrameFingerprint.from(image: img)
+                session.store(image: img, fp: fp)
                 bestImg = img
+
+                let now = CFAbsoluteTimeGetCurrent()
                 let fromBefore = beforeFP.diff(against: fp)
                 let fromPrev = prevFP.diff(against: fp)
                 prevFP = fp
@@ -805,38 +1093,26 @@ final class CaptureEngine {
                         stableSince = nil
                     }
                 }
-            } else if sawChange {
-                // No new stream frame means the window stopped repainting -> stable!
-                if stableSince == nil { stableSince = now }
+
+                if sawChange, let s = stableSince, (now - s) >= stableSec {
+                    break
+                }
+                if !sawChange && now >= reactDeadline {
+                    break
+                }
+            } else {
+                if CFAbsoluteTimeGetCurrent() >= reactDeadline { break }
             }
 
-            if sawChange, let s = stableSince, (now - s) >= stableSec {
-                break
-            }
-            if !sawChange && now >= reactDeadline {
-                // One final forced readback before declaring unchanged
-                if let img = try? await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config) {
-                    session.seedExternalImage(img)
-                    let fp = FrameFingerprint.from(image: img)
-                    let d = beforeFP.diff(against: fp)
-                    bestImg = img
-                    if d.pct > 0.15 {
-                        sawChange = true
-                        bestDiff = d
-                        stableSince = CFAbsoluteTimeGetCurrent()
-                        continue
-                    }
-                }
-                break
-            }
+            try? await Task.sleep(nanoseconds: 35_000_000)
         }
 
         let finalImg: CGImage
         if let img = bestImg {
             finalImg = img
         } else {
-            finalImg = try await SCScreenshotManager.captureImage(contentFilter: session.filter, configuration: session.config)
-            session.seedExternalImage(finalImg)
+            finalImg = try await safeCaptureImage(filter: session.filter, config: session.config, timeout: 2.8)
+            session.store(image: finalImg, fp: FrameFingerprint.from(image: finalImg))
         }
 
         let finalFP = FrameFingerprint.from(image: finalImg)

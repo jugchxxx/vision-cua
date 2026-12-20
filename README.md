@@ -10,15 +10,16 @@ Built for vision agents (**Google Antigravity**, Claude Code, Cursor, Codex, Gem
 
 | Feature | macOS (`macos/`, Swift) | Windows (`windows/`, C# .NET 8) |
 |---|---|---|
-| **Background capture (even occluded windows)** | Hot `ScreenCaptureKit` GPU stream (`ignoreShadowsSingleWindow`) | `PrintWindow(PW_RENDERFULLCONTENT)` + shadowless `DWMWA_EXTENDED_FRAME_BOUNDS` |
-| **Background input (no cursor hijack)** | Tier 1: `AXUIElement` · Tier 2: window-bound `NSEvent` + SkyLight `ownerCid` + `flagsChanged` sync | Tier 1: COM `IUIAutomation` · Tier 2: window-bound `PostMessageW` · Tier 3: `SendInput` fallback |
+| **Background capture (even occluded windows)** | Stateless 35–60ms `SCScreenshotManager` GPU app-composite (`include_panels: true` captures main window + floating `NSPanel`s/`QMenu`s without Antigravity, works on negative-Y multi-monitor, 0% idle CPU) | `PrintWindow(PW_RENDERFULLCONTENT)` + shadowless `DWMWA_EXTENDED_FRAME_BOUNDS` |
+| **Background input (no cursor hijack)** | Tier 1: `AXUIElement` (window-guarded) · Tier 2: window-bound `NSEvent` + SkyLight `ownerCid` + same-PID child/popup auto-routing + RU/non-Latin TIS layout-proof hotkeys + `ax_guard` on `replace: true` | Tier 1: COM `IUIAutomation` · Tier 2: window-bound `PostMessageW` · Tier 3: `SendInput` fallback |
 | **3D / Creative apps (Blender, Figma, etc.)** | Left/Middle/Right `drag`, `modifiers`, `move`+`key`, `numpad0..9`, Continuous Grab warp guard | Left/Middle/Right `drag`, `modifiers`, `scroll` + modifiers, `numpad0..9`, PerMonitorV2 DPI |
 | **Native Menu Bar invocation (`op: "menu"`)** | Background `AXMenuBar` traversal | Background COM `IUIAutomation` `MenuBar`/`MenuItem` traversal |
 | **Smart visual settle** | Live 32×20 perceptual frame-diff (~315ms click + settle) | Live 32×20 perceptual frame-diff (`105ms` stable window) |
 | **Precision targeting** | Normalized `0..1000`, edge-only `ruler`, 1:1 Retina `zoom` + sticky `keep_zoom` | Normalized `0..1000`, edge-only `ruler`, 1:1 native `zoom` + sticky `keep_zoom` |
 | **Micro-video (`.mp4`)** | Hardware H.264 `VideoToolbox` / `AVAssetWriter` (+ optional app/system audio) | Native Windows Media Foundation `IMFSinkWriter` H.264 (zero FFmpeg required) |
-| **Live Session HUD** | Strictly inner-window 4-color volumetric glow + Z-order occlusion mask + vector SVG dart `AGY` cursor (`sharingType = .none`) | Strictly inner-window 4-color volumetric glow + Z-order occlusion cutout + vector dart `AGY` cursor (`WDA_EXCLUDEFROMCAPTURE`) |
-| **Emergency kill-switch** | Global `Esc×2` (`CGEventTap`) | Global `Esc×2` (`WH_KEYBOARD_LL`) |
+| **Live Session HUD** | Strictly inner-window 4-color volumetric glow + 2-mode unobstructed/occlusion Z-order (never sinks behind app, zero bleed) + crisp vector SVG dart `AGY` cursor (`sharingType = .none`) | Strictly inner-window 4-color volumetric glow + Z-order occlusion cutout + vector dart `AGY` cursor (`WDA_EXCLUDEFROMCAPTURE`) |
+| **Safety & Kill-switches** | Global `Esc×2` + foreground physical mouse-move takeover (`CGEventTap`) + hot-reloaded `policy.json` (`allow_apps`, `deny_apps`, `readonly_apps`) | Global `Esc×2` (`WH_KEYBOARD_LL`) |
+| **Fast Flash Subagent** | Bundled Antigravity `desktop-cua` subagent (`Model: "flash"` default, just like `browser`) | Bundled Antigravity `desktop-cua` subagent (`Model: "flash"` default) |
 | **Packaging** | Single native Swift binary (~6s compile, zero external deps) | Single self-contained `vision-cua.exe` (pure Win32 + COM, zero WinForms/WPF bloat) |
 
 ---

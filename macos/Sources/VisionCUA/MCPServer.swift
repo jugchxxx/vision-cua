@@ -96,14 +96,15 @@ final class MCPServer {
                 ]),
                 "serverInfo": .object([
                     "name": .string("vision-cua"),
-                    "version": .string("0.2.6")
+                    "version": .string("0.2.9")
                 ]),
                 "instructions": .string(
                     "Fast multimodal macOS GUI control using normalized 0..1000 coordinates. " +
-                    "Prefer targeting a specific background window via `window_id` or `app` (`background: true` by default — never moves the user's cursor or steals focus). " +
-                    "Workflow: 1) `windows` to find target window_id, 2) `look` (with optional `zoom: [x1,y1,x2,y2]` for 1:1 Retina or `watch_seconds` for .mp4 video+audio clips), " +
-                    "3) `act` to batch multiple steps (`click`, `type`, `paste`, `key`, `scroll`, `drag`) + automatic visual settle and post-action screenshot in a single call. " +
-                    "Pass `frame_id` from a zoomed `look` into `act` to click in 0..1000 relative to that zoom."
+                    "Prefer targeting a specific window via `window_id` or `app` (`background: true` by default — never moves the user's cursor or steals focus; `include_panels: true` by default composites the app's main window + floating NSPanels/menus without overlapping Antigravity). " +
+                    "Workflow: 1) `windows` to find target window_id (including floating panels), 2) `look` (with optional `zoom: [x1,y1,x2,y2]` for 1:1 Retina or `watch_seconds` for .mp4 video+audio clips), " +
+                    "3) `act` to batch multiple steps (`click`, `type`, `paste`, `key`, `scroll`, `drag`, `menu`, `focus`) + automatic visual settle and post-action screenshot in a single call. " +
+                    "Pass `frame_id` from a zoomed or `screen: true` `look` into `act` (with optional `window_id`/`app`) to map 0..1000 cleanly without manual coordinate conversion. " +
+                    "For foreground apps with hidesOnDeactivate NSPanels (e.g. DaVinci Resolve Fairlight), `keep_focus: true` (default when background=false or op='focus') keeps the app and its panels active across calls."
                 )
             ])
             if let id = id { sendResult(id: id, result: result) }
@@ -200,6 +201,10 @@ final class MCPServer {
                             "type": .string("boolean"),
                             "description": .string("Set true to capture the full primary display.")
                         ]),
+                        "include_panels": .object([
+                            "type": .string("boolean"),
+                            "description": .string("When targeting a window/app, composite all visible windows of that app (main window + floating NSPanels, plugin windows, popovers, context menus) without overlapping apps like Antigravity. Default true.")
+                        ]),
                         "zoom": .object([
                             "type": .string("array"),
                             "items": .object(["type": .string("number")]),
@@ -265,7 +270,7 @@ final class MCPServer {
                         ]),
                         "frame_id": .object([
                             "type": .string("string"),
-                            "description": .string("Optional frame_id from a previous `look` (required if clicking in 0..1000 relative to a zoomed crop; also carries target window automatically).")
+                            "description": .string("Optional frame_id from a previous `look` (zoomed crop OR `screen: true`). Can be combined with `window_id`/`app` so 0..1000 coordinates map in the frame_id's space while events dispatch to the target window.")
                         ]),
                         "background": .object([
                             "type": .string("boolean"),
@@ -273,7 +278,15 @@ final class MCPServer {
                         ]),
                         "focus_hint": .object([
                             "type": .string("boolean"),
-                            "description": .string("Send SkyLight focus-without-raise hint before background NSEvent delivery (enables Blender/Metal/Electron background clicks & drags; restores prior key focus after batch). Default true.")
+                            "description": .string("Send SkyLight focus-without-raise hint before background NSEvent delivery (enables Blender/Metal/Electron background clicks & drags; restores prior key focus after batch unless keep_focus=true). Default true.")
+                        ]),
+                        "keep_focus": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Keep the target app focused after the batch completes instead of restoring prior key focus (prevents hidesOnDeactivate NSPanels from disappearing between calls). Defaults to true when background=false or steps contain op='focus', otherwise false.")
+                        ]),
+                        "include_panels": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Composite target app's main window + floating NSPanels/menus during settle & post-action capture without overlapping apps. Default true.")
                         ]),
                         "steps": .object([
                             "type": .string("array"),
@@ -301,7 +314,8 @@ final class MCPServer {
                                     "dx": .object(["type": .string("integer"), "description": .string("Horizontal scroll lines")]),
                                     "dy": .object(["type": .string("integer"), "description": .string("Vertical scroll lines (negative=down, positive=up)")]),
                                     "text": .object(["type": .string("string"), "description": .string("Text for type/paste (full Unicode/Cyrillic safe)")]),
-                                    "replace": .object(["type": .string("boolean"), "description": .string("For type: replace existing field value")]),
+                                    "replace": .object(["type": .string("boolean"), "description": .string("For type: replace existing field value (guarded by AX focus role so it won't blast cmd+a into non-editable Timeline/Media Pool)")]),
+                                    "force_replace": .object(["type": .string("boolean"), "description": .string("For type: bypass AX non-editable guard when replace=true on custom widgets that don't expose text role.")]),
                                     "key": .object(["type": .string("string"), "description": .string("Key or hotkey combo e.g. 'Return', 'Escape', 'cmd+k', 'numpad0'")]),
                                     "path": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("For op='menu': macOS menu bar path e.g. ['File', 'Export', 'glTF 2.0'] invoked cleanly in background via AXMenuBar.")]),
                                     "modifiers": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional modifier keys for click, drag, scroll, or key: ['shift', 'cmd', 'alt', 'ctrl'].")]),
@@ -413,6 +427,9 @@ final class MCPServer {
             guard let targetApp = app, !targetApp.isEmpty else {
                 return toolError("Missing 'app' parameter for launch")
             }
+            if let blocked = PolicyGuard.shared.check(appName: targetApp, isWrite: true) {
+                return toolError(blocked)
+            }
             let bg = args["background"]?.boolValue ?? true
             let res = WindowManager.shared.launchApp(nameOrBundle: targetApp, background: bg)
             if !res.ok { return toolError(res.message) }
@@ -437,7 +454,12 @@ final class MCPServer {
             ]))
 
         case "focus":
+            if let win = WindowManager.shared.findWindow(windowID: wid, app: app),
+               let blocked = PolicyGuard.shared.check(appName: win.appName, bundleID: win.bundleID, isWrite: true) {
+                return toolError(blocked)
+            }
             let res = WindowManager.shared.focusWindow(windowID: wid, app: app)
+            OverlayHUD.shared.keepSessionAlive(seconds: 120.0)
             return res.ok
                 ? toolSuccess(meta: .object(["ok": .bool(true), "message": .string(res.message)]))
                 : toolError(res.message)
@@ -446,8 +468,13 @@ final class MCPServer {
             guard let arr = args["bounds"]?.arrayValue else {
                 return toolError("Missing 'bounds': [x1, y1, x2, y2] in 0..1000")
             }
+            if let win = WindowManager.shared.findWindow(windowID: wid, app: app),
+               let blocked = PolicyGuard.shared.check(appName: win.appName, bundleID: win.bundleID, isWrite: true) {
+                return toolError(blocked)
+            }
             let nums = arr.compactMap { $0.doubleValue }
             let res = WindowManager.shared.moveResizeWindow(windowID: wid, app: app, normBounds: nums)
+            OverlayHUD.shared.keepSessionAlive(seconds: 120.0)
             return res.ok
                 ? toolSuccess(meta: .object(["ok": .bool(true), "message": .string(res.message)]))
                 : toolError(res.message)
@@ -455,6 +482,7 @@ final class MCPServer {
         default:
             let includeHidden = args["include_hidden"]?.boolValue ?? false
             let list = WindowManager.shared.listWindows(appFilter: app, includeOffscreen: includeHidden)
+            OverlayHUD.shared.keepSessionAlive(seconds: 120.0)
             let screen = WindowManager.shared.primaryDisplayBounds()
             return toolSuccess(meta: .object([
                 "permissions": .object([
@@ -470,28 +498,49 @@ final class MCPServer {
 
     // MARK: - Target Resolution Helper
 
-    private func resolveTarget(args: JSONValue) -> (target: CaptureTarget, winInfo: WindowInfo?, baseViewport: ViewportState?, error: String?) {
-        // 1. If frame_id is passed, inherit its exact target & zoom viewport!
+    private func resolveTarget(args: JSONValue, includePanels: Bool = true) -> (target: CaptureTarget, winInfo: WindowInfo?, baseViewport: ViewportState?, error: String?) {
+        let explicitWID = args["window_id"]?.intValue.map { CGWindowID($0) }
+        let explicitApp = args["app"]?.stringValue
+        let hasExplicitWindow = (explicitWID != nil) || (explicitApp != nil && !(explicitApp!.isEmpty))
+        let explicitPanels = args["include_panels"]?.boolValue
+
+        // 1. If frame_id is passed, inherit its exact coordinate viewport (and target unless overridden by window_id/app)!
         if let fid = args["frame_id"]?.stringValue, !fid.isEmpty {
             if let vp = CaptureEngine.shared.viewport(for: fid) {
-                switch vp.target {
-                case .window(let wid, _):
-                    let liveWin = WindowManager.shared.findWindow(windowID: wid, app: nil)
-                    // Refresh targetBounds if window moved since last look, preserving cropNorm
-                    let updatedVP = ViewportState(
+                var baseVP = vp
+                if case .window(let vpWID, _, _) = vp.target,
+                   let liveVPWin = WindowManager.shared.findWindow(windowID: vpWID, app: nil) {
+                    baseVP = ViewportState(
                         frameID: vp.frameID,
                         target: vp.target,
-                        targetBounds: liveWin?.bounds ?? vp.targetBounds,
+                        targetBounds: liveVPWin.bounds,
                         cropNorm: vp.cropNorm,
                         imageWidth: vp.imageWidth,
                         imageHeight: vp.imageHeight,
-                        appName: liveWin?.appName ?? vp.appName,
-                        windowTitle: liveWin?.title ?? vp.windowTitle,
+                        appName: liveVPWin.appName,
+                        windowTitle: liveVPWin.title,
                         createdAt: vp.createdAt
                     )
-                    return (vp.target, liveWin, updatedVP, nil)
+                }
+
+                // Allow combining a screen:true (or main-window) frame_id with an explicit window_id/app!
+                // Keeps baseVP for pixel-exact 0..1000 -> global point mapping while targeting the requested window.
+                if hasExplicitWindow {
+                    guard let win = WindowManager.shared.findWindow(windowID: explicitWID, app: explicitApp) else {
+                        return (.display(CGMainDisplayID()), nil, nil, "Target window not found (window_id=\(explicitWID.map(String.init) ?? "nil"), app=\(explicitApp ?? "nil")). Call `windows` to inspect open windows.")
+                    }
+                    let tgt = CaptureTarget.window(windowID: win.windowID, pid: win.pid, includePanels: includePanels)
+                    return (tgt, win, baseVP, nil)
+                }
+
+                switch vp.target {
+                case .window(let wid, let pid, let vpPanels):
+                    let liveWin = WindowManager.shared.findWindow(windowID: wid, app: nil)
+                    let finalPanels = explicitPanels ?? vpPanels
+                    let tgt = CaptureTarget.window(windowID: wid, pid: liveWin?.pid ?? pid, includePanels: finalPanels)
+                    return (tgt, liveWin, baseVP, nil)
                 case .display:
-                    return (vp.target, nil, vp, nil)
+                    return (vp.target, nil, baseVP, nil)
                 }
             } else {
                 return (.display(CGMainDisplayID()), nil, nil, "Unknown or expired frame_id: \(fid)")
@@ -504,13 +553,11 @@ final class MCPServer {
         }
 
         // 3. Window by ID or app name
-        let wid = args["window_id"]?.intValue.map { CGWindowID($0) }
-        let app = args["app"]?.stringValue
-        if wid != nil || (app != nil && !(app!.isEmpty)) {
-            guard let win = WindowManager.shared.findWindow(windowID: wid, app: app) else {
-                return (.display(CGMainDisplayID()), nil, nil, "Target window not found (window_id=\(wid.map(String.init) ?? "nil"), app=\(app ?? "nil")). Call `windows` to inspect open windows.")
+        if hasExplicitWindow {
+            guard let win = WindowManager.shared.findWindow(windowID: explicitWID, app: explicitApp) else {
+                return (.display(CGMainDisplayID()), nil, nil, "Target window not found (window_id=\(explicitWID.map(String.init) ?? "nil"), app=\(explicitApp ?? "nil")). Call `windows` to inspect open windows.")
             }
-            return (.window(windowID: win.windowID, pid: win.pid), win, nil, nil)
+            return (.window(windowID: win.windowID, pid: win.pid, includePanels: includePanels), win, nil, nil)
         }
 
         // 4. Default to primary display if neither window_id nor app given
@@ -528,7 +575,7 @@ final class MCPServer {
         fallbackApp: String?,
         fullControl: Bool
     ) -> (bounds: CGRect, wid: CGWindowID?, appName: String?, controllingComputer: Bool) {
-        if case .window(let wid, _) = target {
+        if case .window(let wid, _, _) = target {
             return (fallbackBounds, wid, fallbackApp, false)
         }
         let primaryH = CGDisplayBounds(CGMainDisplayID()).height
@@ -543,9 +590,14 @@ final class MCPServer {
 
     private func handleLook(args: JSONValue) async -> JSONValue {
         let t0 = CFAbsoluteTimeGetCurrent()
-        let resolved = resolveTarget(args: args)
+        let includePanels = args["include_panels"]?.boolValue ?? true
+        let resolved = resolveTarget(args: args, includePanels: includePanels)
         if let err = resolved.error {
             return toolError(err)
+        }
+        if let w = resolved.winInfo,
+           let blocked = PolicyGuard.shared.check(appName: w.appName, bundleID: w.bundleID, isWrite: false) {
+            return toolError(blocked)
         }
 
         let target = resolved.target
@@ -569,7 +621,7 @@ final class MCPServer {
                     OverlayHUD.shared.showWindowGlow(quartzBounds: w.bounds, status: wantAudio ? "recording + audio ●" : "recording ●", appName: w.appName, controllingComputer: false, recording: true, targetWindowID: w.windowID)
                 }
                 KillSwitch.shared.reset()
-                let recInfo = try await CaptureEngine.shared.startRecording(target: target, audio: wantAudio)
+                let recHandle = try await CaptureEngine.shared.startRecording(target: target, audio: wantAudio)
                 let deadline = CFAbsoluteTimeGetCurrent() + clamped
                 while CFAbsoluteTimeGetCurrent() < deadline {
                     if KillSwitch.shared.isAborted() {
@@ -579,10 +631,8 @@ final class MCPServer {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
                 if let finished = await CaptureEngine.shared.stopRecording(
-                    recorder: recInfo.recorder,
-                    target: target,
-                    audio: wantAudio,
-                    startWall: recInfo.startWall
+                    handle: recHandle,
+                    target: target
                 ) {
                     videoPath = finished.url.path
                     videoFrames = finished.frameCount
@@ -601,7 +651,7 @@ final class MCPServer {
                     targetWindowID: hud.wid
                 )
                 OverlayHUD.shared.ensureCursorVisible(in: hud.bounds)
-                let holdSec: Double = isDone ? 0.75 : (hud.wid != nil ? 24.0 : 4.0)
+                let holdSec: Double = isDone ? 0.75 : (hud.wid != nil ? 120.0 : 8.0)
                 OverlayHUD.shared.scheduleFadeOut(after: holdSec)
             }
             let captureMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
@@ -631,9 +681,10 @@ final class MCPServer {
             if let title = rendered.viewport.windowTitle, !title.isEmpty {
                 metaObj["title"] = .string(title)
             }
-            if case .window(let wid, let pid) = target {
+            if case .window(let wid, let pid, let incPanels) = target {
                 metaObj["window_id"] = .int(Int(wid))
                 metaObj["pid"] = .int(Int(pid))
+                metaObj["include_panels"] = .bool(incPanels)
             }
             if zoomNums != nil {
                 let c = rendered.viewport.cropNorm
@@ -649,9 +700,13 @@ final class MCPServer {
                 metaObj["video_frames"] = .int(videoFrames ?? 0)
                 metaObj["audio_recorded"] = .bool(wantAudio)
             }
-            if wantAXHints, case .window(let wid, let pid) = target {
+            if wantAXHints, case .window(let wid, let pid, _) = target {
                 let hints = WindowManager.shared.collectCompactAXHints(pid: pid, windowID: wid, viewport: rendered.viewport)
                 metaObj["ax_hints"] = .array(hints.map { $0.toJSON() })
+            }
+
+            if isDone {
+                await CaptureEngine.shared.stopAllStreams()
             }
 
             let inlineImg = args["inline_image"]?.boolValue ?? false
@@ -673,9 +728,14 @@ final class MCPServer {
             return toolError("Missing or empty 'steps' array")
         }
 
-        let resolved = resolveTarget(args: args)
+        let includePanels = args["include_panels"]?.boolValue ?? true
+        let resolved = resolveTarget(args: args, includePanels: includePanels)
         if let err = resolved.error {
             return toolError(err)
+        }
+        if let w = resolved.winInfo,
+           let blocked = PolicyGuard.shared.check(appName: w.appName, bundleID: w.bundleID, isWrite: true) {
+            return toolError(blocked)
         }
 
         let target = resolved.target
@@ -683,7 +743,7 @@ final class MCPServer {
         let targetPID: pid_t?
         let targetWID: CGWindowID?
         switch target {
-        case .window(let wid, let pid):
+        case .window(let wid, let pid, _):
             isWindowTarget = true
             targetWID = wid
             targetPID = pid
@@ -696,6 +756,9 @@ final class MCPServer {
         // Background mode is DEFAULT when targeting a specific window!
         let background = args["background"]?.boolValue ?? isWindowTarget
         let focusHint = args["focus_hint"]?.boolValue ?? true
+        let hasFocusStep = steps.contains { $0["op"]?.stringValue?.lowercased() == "focus" }
+        let explicitKeepFocus = (args["keep_focus"]?.boolValue == true)
+        let keepFocus = args["keep_focus"]?.boolValue ?? (!background || hasFocusStep)
         let wantSettle = args["settle"]?.boolValue ?? true
         let settleTimeoutMs = args["settle_timeout_ms"]?.intValue ?? 1500
         let showMarker = args["show_marker"]?.boolValue ?? true
@@ -708,12 +771,15 @@ final class MCPServer {
 
         KillSwitch.shared.ensureStarted()
         KillSwitch.shared.reset()
+        defer { KillSwitch.shared.armForegroundMouseAbort(false) }
 
         do {
             // 1. Capture pre-action baseline fingerprint (fast ~15ms)
             let before = try await CaptureEngine.shared.grabRawImage(target: target, forceFresh: false)
+            let targetWindowBounds = resolved.winInfo?.bounds ?? before.bounds
+            let targetAppName = resolved.winInfo?.appName ?? before.appName
 
-            // Build active coordinate mapper (preserves zoom crop if frame_id was passed!)
+            // Build active coordinate mapper (preserves screen or zoom frame_id coordinate space!)
             let activeVP = resolved.baseViewport ?? ViewportState(
                 frameID: "live",
                 target: target,
@@ -726,21 +792,21 @@ final class MCPServer {
                 createdAt: CFAbsoluteTimeGetCurrent()
             )
 
-            // If foreground mode (`background: false`) targets a specific window, guarantee that window is raised
-            // and unobscured BEFORE posting global HID events so clicks NEVER land on whatever app is above it!
-            if !background, let wid = targetWID, let pid = targetPID {
+            // If foreground mode (`background: false`) or explicit `keep_focus: true` targets a specific window,
+            // ensure the app is activated cleanly (preserving floating NSPanels!) BEFORE posting events.
+            if (!background || explicitKeepFocus), let wid = targetWID, let pid = targetPID {
                 let firstIsFocus = steps.first?["op"]?.stringValue?.lowercased() == "focus"
                 if !firstIsFocus {
                     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-                    let vis = WindowManager.shared.visibleFraction(windowID: wid, bounds: activeVP.targetBounds)
-                    if frontPid != pid || vis < 0.92 {
-                        _ = WindowManager.shared.focusWindow(windowID: wid, app: activeVP.appName)
+                    let vis = WindowManager.shared.visibleFraction(windowID: wid, bounds: targetWindowBounds)
+                    if frontPid != pid || (!background && vis < 0.92) {
+                        _ = WindowManager.shared.focusWindow(windowID: wid, app: targetAppName)
                         try? await Task.sleep(nanoseconds: 110_000_000)
                     }
                 }
             }
 
-            let hudTarget = resolveHUDTarget(target: target, fallbackBounds: activeVP.targetBounds, fallbackApp: activeVP.appName, fullControl: !background)
+            let hudTarget = resolveHUDTarget(target: target, fallbackBounds: targetWindowBounds, fallbackApp: targetAppName, fullControl: !background)
             if showOverlay {
                 OverlayHUD.shared.showWindowGlow(
                     quartzBounds: hudTarget.bounds,
@@ -753,28 +819,75 @@ final class MCPServer {
             }
 
             // Optional micro-video recording during batch + settle
-            var activeRec: (recorder: MicroVideoRecorder, sessionKey: String, startWall: CFAbsoluteTime)? = nil
+            var activeRec: ActiveRecordingHandle? = nil
             if wantRecord {
                 activeRec = try? await CaptureEngine.shared.startRecording(target: target, audio: wantAudio)
             }
 
             // Save hardware cursor if foreground, and save prior frontmost process for background focus restore
             let savedCursor = (!background && restoreCursor) ? InputEngine.shared.currentCursorLocation() : nil
-            let prevFront = background ? InputEngine.shared.captureFrontmostProcess() : nil
+            let prevFront = (background && !keepFocus) ? InputEngine.shared.captureFrontmostProcess() : nil
             var usedBackgroundKeyHint = false
+            var didExplicitFocus = false
 
             var outcomes: [StepOutcome] = []
             var markersGlobal: [(pt: CGPoint, label: String)] = []
             var lastPoint: CGPoint? = nil
+            var lastRoutedTarget: (wid: CGWindowID, bounds: CGRect, layer: Int)? = nil
+            var lastKeyedBackgroundWID: CGWindowID? = nil
             var aborted = false
-            let winCenter = CGPoint(x: activeVP.targetBounds.midX, y: activeVP.targetBounds.midY)
+            let winCenter = CGPoint(x: targetWindowBounds.midX, y: targetWindowBounds.midY)
             let totalSteps = steps.count
+
+            // Same-PID child panel / popup menu auto-routing helpers (active when include_panels=true)
+            func resolvePointerTarget(at pt: CGPoint) -> (wid: CGWindowID?, bounds: CGRect, layer: Int, focusHint: Bool, routed: Bool) {
+                guard includePanels, let pid = targetPID, let wid = targetWID else {
+                    return (targetWID, targetWindowBounds, 0, focusHint, false)
+                }
+                let hit = WindowManager.shared.topmostWindowOfPid(pid, containing: pt, fallbackWID: wid, fallbackBounds: targetWindowBounds)
+                lastRoutedTarget = hit
+                return (hit.wid, hit.bounds, hit.layer, focusHint && hit.layer < 100, hit.wid != wid)
+            }
+
+            func resolveKeyboardTarget() -> (wid: CGWindowID?, bounds: CGRect, layer: Int, focusHint: Bool, routed: Bool) {
+                guard includePanels, let pid = targetPID, let wid = targetWID else {
+                    return (targetWID, targetWindowBounds, 0, focusHint, false)
+                }
+                let active = WindowManager.shared.activeKeyboardWindowOfPid(pid, fallbackWID: wid, fallbackBounds: targetWindowBounds)
+                if active.isPopup {
+                    return (active.wid, active.bounds, active.layer, false, active.wid != wid)
+                }
+                if let prev = lastRoutedTarget {
+                    return (prev.wid, prev.bounds, prev.layer, focusHint && prev.layer < 100, prev.wid != wid)
+                }
+                return (active.wid, active.bounds, active.layer, focusHint && active.layer < 100, active.wid != wid)
+            }
+
+            func annotateRouted(_ out: StepOutcome, wid: CGWindowID?, routed: Bool) -> StepOutcome {
+                guard routed, let w = wid else { return out }
+                let tag = "routed->wid=\(w)"
+                let merged = (out.detail?.isEmpty == false) ? "\(out.detail!) (\(tag))" : tag
+                return StepOutcome(op: out.op, ok: out.ok, backend: out.backend, detail: merged)
+            }
+
+            // Arm physical mouse-move takeover interrupt ONLY in foreground mode (`background: false`)
+            // so the user stays 100% free to use their mouse during background batches!
+            if !background {
+                KillSwitch.shared.armForegroundMouseAbort(true)
+            }
 
             // 2. Execute step batch
             for (idx, step) in steps.enumerated() {
                 if KillSwitch.shared.isAborted() {
                     aborted = true
-                    if showOverlay { OverlayHUD.shared.pulseAborted() }
+                    if showOverlay { OverlayHUD.shared.pulseAborted(reason: KillSwitch.shared.abortReason() ?? "double_esc") }
+                    break
+                }
+                // In foreground mode, guard against misclicking into a denied/read-only frontmost app
+                if !background, let front = NSWorkspace.shared.frontmostApplication,
+                   let fName = front.localizedName,
+                   let blocked = PolicyGuard.shared.check(appName: fName, bundleID: front.bundleIdentifier ?? "", isWrite: true) {
+                    outcomes.append(StepOutcome(op: step["op"]?.stringValue ?? "step", ok: false, backend: "policy_guard", detail: blocked))
                     break
                 }
                 guard let op = step["op"]?.stringValue?.lowercased() else {
@@ -795,9 +908,11 @@ final class MCPServer {
                     let btn = step["button"]?.stringValue ?? "left"
                     let cnt = step["count"]?.intValue ?? 1
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-                    let method = step["method"]?.stringValue ?? "auto"
+                    let rawMethod = step["method"]?.stringValue ?? "auto"
+                    let ptrTarget = resolvePointerTarget(at: pt)
+                    let effMethod = (ptrTarget.layer >= 100 && rawMethod == "auto") ? "event" : rawMethod
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)clicking\(wantRecord ? " ●" : "")", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)clicking\(wantRecord ? " ●" : "")")
                         OverlayHUD.shared.glideCursor(to: pt, duration: 0.08)
                         try? await Task.sleep(nanoseconds: 45_000_000)
                         OverlayHUD.shared.pulseClick(at: pt, button: btn, count: cnt)
@@ -809,13 +924,18 @@ final class MCPServer {
                         modifiers: mods,
                         background: background,
                         pid: targetPID,
-                        windowID: targetWID,
-                        windowBounds: activeVP.targetBounds,
-                        method: method,
-                        focusHint: focusHint
+                        windowID: ptrTarget.wid,
+                        windowBounds: ptrTarget.bounds,
+                        method: effMethod,
+                        focusHint: ptrTarget.focusHint
                     )
-                    if out.backend == "nsevent_pid" { usedBackgroundKeyHint = true }
-                    outcomes.append(out)
+                    if out.backend == "nsevent_pid" && ptrTarget.focusHint {
+                        usedBackgroundKeyHint = true
+                        lastKeyedBackgroundWID = ptrTarget.wid
+                    } else {
+                        lastKeyedBackgroundWID = nil
+                    }
+                    outcomes.append(annotateRouted(out, wid: ptrTarget.wid, routed: ptrTarget.routed))
 
                 case "move":
                     guard let nx = step["x"]?.doubleValue, let ny = step["y"]?.doubleValue else {
@@ -824,10 +944,12 @@ final class MCPServer {
                     }
                     let pt = activeVP.toGlobalPoint(normX: nx, normY: ny)
                     lastPoint = pt
+                    let ptrTarget = resolvePointerTarget(at: pt)
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
                         OverlayHUD.shared.glideCursor(to: pt, duration: 0.14)
                     }
-                    outcomes.append(InputEngine.shared.move(at: pt, background: background, pid: targetPID, windowID: targetWID, windowBounds: activeVP.targetBounds))
+                    let out = InputEngine.shared.move(at: pt, background: background, pid: targetPID, windowID: ptrTarget.wid, windowBounds: ptrTarget.bounds)
+                    outcomes.append(annotateRouted(out, wid: ptrTarget.wid, routed: ptrTarget.routed))
 
                 case "drag":
                     guard let fromArr = step["from"]?.arrayValue, fromArr.count == 2,
@@ -845,10 +967,11 @@ final class MCPServer {
                     let btn = step["button"]?.stringValue ?? "left"
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
                     let dur = step["duration_ms"]?.intValue ?? 360
+                    let ptrTarget = resolvePointerTarget(at: fPt)
                     let trackHUD = showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen
                     if trackHUD {
                         let dragLabel = btn == "middle" ? "orbiting" : "dragging"
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)\(dragLabel)", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)\(dragLabel)")
                         OverlayHUD.shared.pulseClick(at: fPt, button: btn, count: 1)
                     }
                     let out = InputEngine.shared.drag(
@@ -859,13 +982,16 @@ final class MCPServer {
                         durationMs: dur,
                         background: background,
                         pid: targetPID,
-                        windowID: targetWID,
-                        windowBounds: activeVP.targetBounds,
-                        focusHint: focusHint,
+                        windowID: ptrTarget.wid,
+                        windowBounds: ptrTarget.bounds,
+                        focusHint: ptrTarget.focusHint,
                         onStepPoint: trackHUD ? { pt in OverlayHUD.shared.moveCursorInstant(to: pt) } : nil
                     )
-                    if out.backend == "nsevent_pid" { usedBackgroundKeyHint = true }
-                    outcomes.append(out)
+                    if out.backend == "nsevent_pid" && ptrTarget.focusHint {
+                        usedBackgroundKeyHint = true
+                        lastKeyedBackgroundWID = ptrTarget.wid
+                    }
+                    outcomes.append(annotateRouted(out, wid: ptrTarget.wid, routed: ptrTarget.routed))
 
                 case "scroll":
                     let nx = step["x"]?.doubleValue ?? 500.0
@@ -874,15 +1000,17 @@ final class MCPServer {
                     let dx = step["dx"]?.intValue ?? 0
                     let dy = step["dy"]?.intValue ?? -5
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                    let ptrTarget = resolvePointerTarget(at: pt)
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)scrolling", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)scrolling")
                         OverlayHUD.shared.glideCursor(to: pt, duration: 0.10)
                         let arrow = dy < 0 ? "↓" : (dy > 0 ? "↑" : (dx < 0 ? "←" : "→"))
                         let modPrefix = mods.isEmpty ? "" : (mods.joined(separator: "+") + "+")
                         OverlayHUD.shared.showActionToast(at: pt, text: "\(arrow) \(modPrefix)scroll", style: "key")
                     }
-                    if !mods.isEmpty { usedBackgroundKeyHint = true }
-                    outcomes.append(InputEngine.shared.scroll(at: pt, dx: dx, dy: dy, modifiers: mods, background: background, pid: targetPID, windowID: targetWID, windowBounds: activeVP.targetBounds))
+                    if !mods.isEmpty && ptrTarget.focusHint { usedBackgroundKeyHint = true }
+                    let out = InputEngine.shared.scroll(at: pt, dx: dx, dy: dy, modifiers: mods, background: background, pid: targetPID, windowID: ptrTarget.wid, windowBounds: ptrTarget.bounds)
+                    outcomes.append(annotateRouted(out, wid: ptrTarget.wid, routed: ptrTarget.routed))
 
                 case "type":
                     guard let text = step["text"]?.stringValue else {
@@ -890,9 +1018,11 @@ final class MCPServer {
                         continue
                     }
                     let replace = step["replace"]?.boolValue ?? false
+                    let forceReplace = step["force_replace"]?.boolValue ?? false
                     let method = step["method"]?.stringValue ?? "auto"
+                    let kbTarget = resolveKeyboardTarget()
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)typing", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)typing")
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "⌨ \(text)", style: "type")
                     }
                     let out = InputEngine.shared.typeText(
@@ -900,25 +1030,35 @@ final class MCPServer {
                         replace: replace,
                         background: background,
                         pid: targetPID,
-                        windowID: targetWID,
-                        windowBounds: activeVP.targetBounds,
+                        windowID: kbTarget.wid,
+                        windowBounds: kbTarget.bounds,
                         lastPoint: lastPoint,
-                        method: method
+                        method: method,
+                        focusHint: kbTarget.focusHint,
+                        forceReplace: forceReplace
                     )
-                    if out.backend != "ax_selected_text" && out.backend != "ax_value" { usedBackgroundKeyHint = true }
-                    outcomes.append(out)
+                    if out.backend != "ax_selected_text" && out.backend != "ax_value" && out.backend != "ax_guard" && kbTarget.focusHint {
+                        usedBackgroundKeyHint = true
+                        lastKeyedBackgroundWID = kbTarget.wid
+                    }
+                    outcomes.append(annotateRouted(out, wid: kbTarget.wid, routed: kbTarget.routed))
 
                 case "paste":
                     guard let text = step["text"]?.stringValue else {
                         outcomes.append(StepOutcome(op: "paste", ok: false, backend: "error", detail: "Missing text"))
                         continue
                     }
+                    let kbTarget = resolveKeyboardTarget()
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)pasting", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)pasting")
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "📋 \(text)", style: "type")
                     }
-                    usedBackgroundKeyHint = true
-                    outcomes.append(InputEngine.shared.pasteText(text, background: background, pid: targetPID, windowID: targetWID, windowBounds: activeVP.targetBounds, lastPoint: lastPoint))
+                    if kbTarget.focusHint {
+                        usedBackgroundKeyHint = true
+                        lastKeyedBackgroundWID = kbTarget.wid
+                    }
+                    let out = InputEngine.shared.pasteText(text, background: background, pid: targetPID, windowID: kbTarget.wid, windowBounds: kbTarget.bounds, lastPoint: lastPoint, focusHint: kbTarget.focusHint)
+                    outcomes.append(annotateRouted(out, wid: kbTarget.wid, routed: kbTarget.routed))
 
                 case "key":
                     guard let keySpec = step["key"]?.stringValue else {
@@ -926,13 +1066,19 @@ final class MCPServer {
                         continue
                     }
                     let mods = step["modifiers"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                    let kbTarget = resolveKeyboardTarget()
+                    let isAlreadyKey = (kbTarget.wid != nil && kbTarget.wid == lastKeyedBackgroundWID && kbTarget.focusHint)
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
                         let label = mods.isEmpty ? keySpec : (mods.joined(separator: "+") + "+" + keySpec)
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)key \(label)", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)key \(label)")
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "⌘ \(label)", style: "key")
                     }
-                    usedBackgroundKeyHint = true
-                    outcomes.append(InputEngine.shared.pressKey(spec: keySpec, modifiers: mods, background: background, pid: targetPID, windowID: targetWID, windowBounds: activeVP.targetBounds, lastPoint: lastPoint))
+                    if kbTarget.focusHint {
+                        usedBackgroundKeyHint = true
+                        lastKeyedBackgroundWID = kbTarget.wid
+                    }
+                    let out = InputEngine.shared.pressKey(spec: keySpec, modifiers: mods, background: background, pid: targetPID, windowID: kbTarget.wid, windowBounds: kbTarget.bounds, lastPoint: lastPoint, focusHint: kbTarget.focusHint, alreadyKey: isAlreadyKey)
+                    outcomes.append(annotateRouted(out, wid: kbTarget.wid, routed: kbTarget.routed))
 
                 case "menu":
                     guard let pathArr = step["path"]?.arrayValue else {
@@ -944,9 +1090,10 @@ final class MCPServer {
                         outcomes.append(StepOutcome(op: "menu", ok: false, backend: "error", detail: "op='menu' requires a target window_id or app"))
                         continue
                     }
+                    lastKeyedBackgroundWID = nil
                     if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
                         let label = path.joined(separator: " › ")
-                        OverlayHUD.shared.showWindowGlow(quartzBounds: hudTarget.bounds, status: "\(stepTag)menu", appName: hudTarget.appName, controllingComputer: hudTarget.controllingComputer, recording: wantRecord, targetWindowID: hudTarget.wid)
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)menu")
                         OverlayHUD.shared.showActionToast(at: lastPoint ?? winCenter, text: "☰ \(label)", style: "key")
                     }
                     let res = WindowManager.shared.invokeMenuBar(pid: pid, path: path)
@@ -954,11 +1101,14 @@ final class MCPServer {
 
                 case "wait":
                     let ms = min(max(step["ms"]?.intValue ?? 250, 10), 10_000)
+                    if ms >= 150 { lastKeyedBackgroundWID = nil }
                     try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
                     outcomes.append(StepOutcome(op: "wait", ok: true, backend: "sleep", detail: "\(ms)ms"))
 
                 case "focus":
-                    let res = WindowManager.shared.focusWindow(windowID: targetWID, app: activeVP.appName)
+                    didExplicitFocus = true
+                    lastKeyedBackgroundWID = nil
+                    let res = WindowManager.shared.focusWindow(windowID: targetWID, app: targetAppName)
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     outcomes.append(StepOutcome(op: "focus", ok: res.ok, backend: "workspace", detail: res.message))
 
@@ -966,45 +1116,50 @@ final class MCPServer {
                     outcomes.append(StepOutcome(op: op, ok: false, backend: "error", detail: "Unsupported op"))
                 }
 
-                // Short inter-step breathing room inside a multi-step batch
+                // Adaptive inter-step breathing room:
+                // - Consecutive rapid keys (Right/BackSpace sequences): 14ms (5x faster 100-step EQ edits!)
+                // - After a click: 45ms so newly opened Qt QMenu/QComboBox popups register in CGWindowList before next hit-test
+                // - Default: 32ms
                 if idx + 1 < steps.count && op != "wait" {
-                    try? await Task.sleep(nanoseconds: 35_000_000)
+                    let nextOp = steps[idx + 1]["op"]?.stringValue?.lowercased() ?? ""
+                    let pauseNs: UInt64
+                    if op == "key" && nextOp == "key" {
+                        pauseNs = 14_000_000
+                    } else if op == "click" {
+                        pauseNs = 45_000_000
+                    } else {
+                        pauseNs = 32_000_000
+                    }
+                    try? await Task.sleep(nanoseconds: pauseNs)
                 }
             }
 
-            // Restore user's previous key focus cleanly if we sent a background SkyLight key-window hint
-            // (85ms grace window lets async Electron/Chromium renderers finish processing mouseUp/keys first!)
-            if usedBackgroundKeyHint, let prev = prevFront, let tPid = targetPID, prev.pid != tPid, prev.windowID != 0 {
-                usleep(85_000)
-                _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: prev.pid, windowID: prev.windowID)
-            }
+            KillSwitch.shared.armForegroundMouseAbort(false)
+            let abortReason = KillSwitch.shared.abortReason()
+            let wasAborted = aborted || KillSwitch.shared.isAborted()
 
-            if let cursor = savedCursor {
+            // If user took over the physical mouse (`mouse_move`), do NOT yank the cursor back!
+            if let cursor = savedCursor, abortReason != "mouse_move" {
                 InputEngine.shared.restoreCursor(to: cursor)
             }
 
-            if showOverlay && !aborted {
-                OverlayHUD.shared.showWindowGlow(
-                    quartzBounds: hudTarget.bounds,
-                    status: isDone ? "done ✓" : "thinking…",
-                    appName: hudTarget.appName,
-                    controllingComputer: hudTarget.controllingComputer,
-                    recording: false,
-                    targetWindowID: hudTarget.wid
-                )
+            if showOverlay && !wasAborted {
+                OverlayHUD.shared.updateStepStatus(isDone ? "done ✓" : "thinking…", recording: false)
                 OverlayHUD.shared.ensureCursorVisible(in: hudTarget.bounds)
-                let holdSec: Double = isDone ? 0.75 : (hudTarget.wid != nil ? 24.0 : 4.0)
+                let holdSec: Double = isDone ? 0.75 : (hudTarget.wid != nil ? 120.0 : 8.0)
                 OverlayHUD.shared.scheduleFadeOut(after: holdSec)
             }
 
-            // 3. Smart visual settle & post-action frame capture
+            // 3. Smart visual settle & post-action frame capture BEFORE restoring focus!
+            // Capturing BEFORE `makeKeyWithoutRaise(prevFront)` ensures Qt QComboBox / QMenu popups
+            // stay open in the post-action screenshot instead of collapsing when key focus returns to Antigravity!
             let postImage: CGImage
             let postBounds: CGRect
             let postApp: String?
             let postTitle: String?
             let metrics: DiffMetrics
 
-            if wantSettle && !aborted {
+            if wantSettle && !wasAborted {
                 let settled = try await CaptureEngine.shared.waitForSettle(
                     target: target,
                     beforeFP: before.fp,
@@ -1032,23 +1187,39 @@ final class MCPServer {
                 )
             }
 
+            // Detect if a transient popup menu / dropdown (`layer 100..105`, e.g. QMenu / QComboBox) is currently open.
+            // If so, keep key focus on the target app so the popup stays alive for the agent's next `act` call!
+            let openPopup = targetPID.flatMap { WindowManager.shared.activePopupWindowOfPid($0) }
+
+            // Restore user's previous key focus cleanly ONLY when:
+            // - background SkyLight key hint was used, AND
+            // - neither `keep_focus` nor an explicit `op: "focus"` step ran, AND
+            // - NO transient popup menu (`QMenu`/`QComboBox`) is currently open!
+            if usedBackgroundKeyHint && !keepFocus && !didExplicitFocus && openPopup == nil,
+               let prev = prevFront, let tPid = targetPID, prev.pid != tPid, prev.windowID != 0 {
+                usleep(45_000)
+                _ = SkyLightBridge.shared.makeKeyWithoutRaise(pid: prev.pid, windowID: prev.windowID)
+            }
+
             var videoPath: String? = nil
             var videoFrames: Int? = nil
             if let rec = activeRec {
                 if let finished = await CaptureEngine.shared.stopRecording(
-                    recorder: rec.recorder,
-                    target: target,
-                    audio: wantAudio,
-                    startWall: rec.startWall
+                    handle: rec,
+                    target: target
                 ) {
                     videoPath = finished.url.path
                     videoFrames = finished.frameCount
                 }
             }
 
-            // Preserve zoomed crop if keep_zoom=true and frame_id had a sub-region crop
-            let hadZoom = activeVP.cropNorm.minX > 0.001 || activeVP.cropNorm.minY > 0.001
-                || activeVP.cropNorm.maxX < 0.999 || activeVP.cropNorm.maxY < 0.999
+            // Preserve zoomed crop if keep_zoom=true, frame_id had a sub-region crop, and coordinate spaces match
+            let sameFrameSpace = abs(activeVP.targetBounds.minX - postBounds.minX) < 2.0
+                && abs(activeVP.targetBounds.minY - postBounds.minY) < 2.0
+                && abs(activeVP.targetBounds.width - postBounds.width) < 2.0
+                && abs(activeVP.targetBounds.height - postBounds.height) < 2.0
+            let hadZoom = sameFrameSpace && (activeVP.cropNorm.minX > 0.001 || activeVP.cropNorm.minY > 0.001
+                || activeVP.cropNorm.maxX < 0.999 || activeVP.cropNorm.maxY < 0.999)
             let postCropNorm = (keepZoom && hadZoom) ? activeVP.cropNorm : CGRect(x: 0, y: 0, width: 1, height: 1)
             let postZoomNums: [Double]? = (keepZoom && hadZoom)
                 ? [postCropNorm.minX * 1000.0, postCropNorm.minY * 1000.0, postCropNorm.maxX * 1000.0, postCropNorm.maxY * 1000.0]
@@ -1084,6 +1255,10 @@ final class MCPServer {
                 captureMs: totalMs
             )
 
+            if isDone {
+                await CaptureEngine.shared.stopAllStreams()
+            }
+
             var metaObj: [String: JSONValue] = [
                 "frame_id": .string(rendered.viewport.frameID),
                 "background": .bool(background),
@@ -1091,10 +1266,13 @@ final class MCPServer {
                 "changed_pct": .double(metrics.changedPct),
                 "settled": .bool(metrics.settled),
                 "elapsed_ms": .int(totalMs),
-                "aborted": .bool(aborted || KillSwitch.shared.isAborted()),
+                "aborted": .bool(wasAborted),
                 "image_path": .string(rendered.filePath),
                 "steps": .array(outcomes.map { $0.toJSON() })
             ]
+            if let reason = abortReason, wasAborted {
+                metaObj["abort_reason"] = .string(reason)
+            }
             if postZoomNums != nil {
                 let c = rendered.viewport.cropNorm
                 metaObj["crop_norm"] = .array([
@@ -1109,6 +1287,10 @@ final class MCPServer {
             }
             if let wid = targetWID {
                 metaObj["window_id"] = .int(Int(wid))
+            }
+            if let pop = openPopup {
+                metaObj["popup_open"] = .bool(true)
+                metaObj["popup_window_id"] = .int(Int(pop.wid))
             }
             if let vp = videoPath {
                 metaObj["video_path"] = .string(vp)

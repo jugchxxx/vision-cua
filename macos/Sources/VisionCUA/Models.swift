@@ -112,7 +112,7 @@ struct WindowInfo {
     let layer: Int
 
     func toJSON() -> JSONValue {
-        return .object([
+        var obj: [String: JSONValue] = [
             "window_id": .int(Int(windowID)),
             "pid": .int(Int(pid)),
             "app": .string(appName),
@@ -127,18 +127,22 @@ struct WindowInfo {
             "bounds_norm": .array(boundsNorm.map { .int($0) }),
             "on_screen": .bool(isOnScreen),
             "frontmost": .bool(isFrontmost)
-        ])
+        ]
+        if layer != 0 {
+            obj["layer"] = .int(layer)
+        }
+        return .object(obj)
     }
 }
 
 enum CaptureTarget: Equatable, Hashable {
     case display(CGDirectDisplayID)
-    case window(windowID: CGWindowID, pid: pid_t)
+    case window(windowID: CGWindowID, pid: pid_t, includePanels: Bool = true)
 
     var cacheKey: String {
         switch self {
         case .display(let d): return "display_\(d)"
-        case .window(let w, _): return "window_\(w)"
+        case .window(let w, _, let panels): return panels ? "window_\(w)_app" : "window_\(w)"
         }
     }
 }

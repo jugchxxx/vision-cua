@@ -1,0 +1,12 @@
+{
+  "allow_apps": [],
+  "deny_apps": [
+    "1Password",
+    "Keychain Access",
+    "Passwords"
+  ],
+  "readonly_apps": [
+    "Terminal",
+    "iTerm2"
+  ]
+}

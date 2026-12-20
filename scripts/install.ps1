@@ -14,9 +14,11 @@ try {
     Pop-Location
 }
 
-New-Item -ItemType Directory -Force -Path (Join-Path $PluginDir "rules"), (Join-Path $PluginDir "assets") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $PluginDir "rules"), (Join-Path $PluginDir "agents"), (Join-Path $PluginDir "assets") | Out-Null
 Copy-Item (Join-Path $RepoRoot "plugin\plugin.json") (Join-Path $PluginDir "plugin.json") -Force
 Copy-Item (Join-Path $RepoRoot "plugin\rules\AGENTS.md") (Join-Path $PluginDir "rules\AGENTS.md") -Force
+Copy-Item (Join-Path $RepoRoot "plugin\agents\desktop-cua.md") (Join-Path $PluginDir "agents\desktop-cua.md") -Force
+Copy-Item (Join-Path $RepoRoot "plugin\policy.example.json") (Join-Path $PluginDir "policy.example.json") -Force
 Copy-Item (Join-Path $RepoRoot "assets\cursor.svg") (Join-Path $PluginDir "assets\cursor.svg") -Force
 
 $EscapedBin = $BinPath.Replace("\", "\\")

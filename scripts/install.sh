@@ -8,9 +8,11 @@ BIN_DIR="$PLUGIN_DIR/bin"
 echo "==> Building VisionCUA (macOS native Swift)..."
 "$REPO_ROOT/macos/build.sh"
 
-mkdir -p "$PLUGIN_DIR/rules" "$PLUGIN_DIR/assets"
+mkdir -p "$PLUGIN_DIR/rules" "$PLUGIN_DIR/agents" "$PLUGIN_DIR/assets"
 cp "$REPO_ROOT/plugin/plugin.json" "$PLUGIN_DIR/plugin.json"
 cp "$REPO_ROOT/plugin/rules/AGENTS.md" "$PLUGIN_DIR/rules/AGENTS.md"
+cp "$REPO_ROOT/plugin/agents/desktop-cua.md" "$PLUGIN_DIR/agents/desktop-cua.md"
+cp "$REPO_ROOT/plugin/policy.example.json" "$PLUGIN_DIR/policy.example.json"
 cp "$REPO_ROOT/assets/cursor.svg" "$PLUGIN_DIR/assets/cursor.svg"
 
 BIN_PATH="$BIN_DIR/vision-cua"

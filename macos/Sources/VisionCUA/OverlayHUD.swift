@@ -152,6 +152,8 @@ private final class InnerWindowGlowView: NSView {
     private var lastAppName: String? = nil
     private var lastControllingComputer: Bool = false
     private var lastOccludersLocal: [CGRect] = []
+    private var lastRenderedSize: CGSize = .zero
+    private var hasRendered = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -313,6 +315,17 @@ private final class InnerWindowGlowView: NSView {
     }
 
     func update(appName: String?, controllingComputer: Bool, recording: Bool, occludersLocalAppKit: [CGRect]) {
+        if hasRendered
+            && appName == lastAppName
+            && controllingComputer == lastControllingComputer
+            && recording == isRecordingStyle
+            && occludersLocalAppKit == lastOccludersLocal
+            && abs(bounds.width - lastRenderedSize.width) < 0.5
+            && abs(bounds.height - lastRenderedSize.height) < 0.5 {
+            return
+        }
+        hasRendered = true
+        lastRenderedSize = bounds.size
         lastAppName = appName
         lastControllingComputer = controllingComputer
         lastOccludersLocal = occludersLocalAppKit
@@ -440,6 +453,9 @@ private final class VirtualCursorView: NSView {
     private let toastLayer = CALayer()
     private let toastText = CrispTextLayer()
     private var customCursorImage: CGImage?
+    private var lastStatusString: String = ""
+    private var lastStatusRecording: Bool = false
+    private var hasRenderedStatus: Bool = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -702,6 +718,13 @@ private final class VirtualCursorView: NSView {
     func updateStatus(_ status: String, recording: Bool) {
         let tip = Self.tipOffset
         let clean = String(status.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
+        if hasRenderedStatus && clean == lastStatusString && recording == lastStatusRecording {
+            return
+        }
+        let recChanged = !hasRenderedStatus || (recording != lastStatusRecording)
+        hasRenderedStatus = true
+        lastStatusString = clean
+        lastStatusRecording = recording
 
         // Crisp regular/medium weights + tabular digits so 1x 1440p displays stay razor-sharp with zero bold smear
         let agyFont = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
@@ -724,10 +747,12 @@ private final class VirtualCursorView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        let cols = recording ? GoogleLight.recordingColors : GoogleLight.ringColors
-        let locs = recording ? GoogleLight.recordingLocations : GoogleLight.ringLocations
-        badgeRimGrad.colors = cols
-        badgeRimGrad.locations = locs
+        if recChanged {
+            let cols = recording ? GoogleLight.recordingColors : GoogleLight.ringColors
+            let locs = recording ? GoogleLight.recordingLocations : GoogleLight.ringLocations
+            badgeRimGrad.colors = cols
+            badgeRimGrad.locations = locs
+        }
 
         badgeLayer.frame = CGRect(x: floor(tip.x + 15.0), y: floor(tip.y - 46.0), width: pillW, height: pillH)
         badgeRimHost.frame = CGRect(x: 0, y: 0, width: pillW, height: pillH)
@@ -862,9 +887,10 @@ private final class VirtualCursorView: NSView {
         toastText.frame = CGRect(x: 0.0, y: 0.0, width: w, height: h)
         CATransaction.commit()
 
+        let alreadyVisible = (toastLayer.animation(forKey: "toastFade") != nil)
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [0.0, 1.0, 1.0, 0.0]
-        fade.keyTimes = [0.0, 0.08, 0.78, 1.0]
+        fade.values = alreadyVisible ? [1.0, 1.0, 0.0] : [0.0, 1.0, 1.0, 0.0]
+        fade.keyTimes = alreadyVisible ? [0.0, 0.78, 1.0] : [0.0, 0.08, 0.78, 1.0]
         fade.duration = 1.15
         fade.isRemovedOnCompletion = true
         toastLayer.removeAnimation(forKey: "toastFade")
@@ -896,8 +922,20 @@ final class OverlayHUD {
     private var workspaceObserver: NSObjectProtocol?
     private var fadeWorkItem: DispatchWorkItem?
     private var currentOccludersQuartz: [CGRect] = []
+    private var sessionActive: Bool = false
+    private var lastBorderLevel: Int? = nil
+    private var lastBorderAnchorWID: CGWindowID? = nil
+    private var lastCursorLevel: Int? = nil
+    private var lastCursorAnchorWID: CGWindowID? = nil
     private let visLock = NSLock()
     private var _visibleAtomic: Bool = true
+
+    private func resetAnchorCacheOnMainThread() {
+        lastBorderLevel = nil
+        lastBorderAnchorWID = nil
+        lastCursorLevel = nil
+        lastCursorAnchorWID = nil
+    }
 
     var isTargetVisibleOnScreen: Bool {
         visLock.withLock { _visibleAtomic }
@@ -907,27 +945,91 @@ final class OverlayHUD {
         self.enabled = ProcessInfo.processInfo.environment["VISION_CUA_NO_OVERLAY"] != "1"
     }
 
-    /// Re-anchors the border & cursor panels strictly above `currentTargetWID` at `.normal` window level
-    /// so macOS WindowServer natively composites ANY other app above our HUD at 120 FPS (zero bleed!).
-    private func anchorPanelsOnMainThread() {
+    /// Re-anchors the border & cursor panels with a zero-flicker 2-mode Z-order engine:
+    /// 1) Unobstructed by other apps (`anchor.elevated == true`): elevates `borderPanel` (`level=4`) & `cursorPanel` (`5`/`102`)
+    ///    so NO click, focus, or floating NSPanel inside the target app can EVER push the HUD behind the app!
+    /// 2) Partially occluded by another app (`anchor.elevated == false`): drops to `targetLayer` (`0`) and verifies
+    ///    actual WindowServer Z-index via `isWindowStrictlyAbove`, only re-ordering if the target actually slipped above HUD!
+    private func anchorPanelsOnMainThread(force: Bool = false) {
         guard let bp = borderPanel else { return }
         if let wid = currentTargetWID, wid != 0 {
-            bp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
-            bp.level = .normal
-            bp.order(.above, relativeTo: Int(wid))
-            if let cp = cursorPanel, cp.isVisible {
-                cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
-                cp.level = .normal
-                cp.order(.above, relativeTo: bp.windowNumber)
+            let anchor = WindowManager.shared.hudAnchorInfo(for: wid, bounds: currentBoundsQuartz)
+            if anchor.elevated {
+                let borderNeedsOrder = force || !bp.isVisible
+                    || lastBorderLevel != anchor.borderLayer
+                    || lastBorderAnchorWID != 0
+                if borderNeedsOrder {
+                    bp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                    if bp.level.rawValue != anchor.borderLayer {
+                        bp.level = NSWindow.Level(rawValue: anchor.borderLayer)
+                    }
+                    bp.orderFrontRegardless()
+                    lastBorderLevel = anchor.borderLayer
+                    lastBorderAnchorWID = 0
+                }
+                if let cp = cursorPanel, cp.isVisible {
+                    let cursorNeedsOrder = force || borderNeedsOrder
+                        || lastCursorLevel != anchor.cursorLayer
+                        || lastCursorAnchorWID != 0
+                    if cursorNeedsOrder {
+                        cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                        if cp.level.rawValue != anchor.cursorLayer {
+                            cp.level = NSWindow.Level(rawValue: anchor.cursorLayer)
+                        }
+                        cp.orderFrontRegardless()
+                        lastCursorLevel = anchor.cursorLayer
+                        lastCursorAnchorWID = 0
+                    }
+                }
+            } else {
+                let actuallyAbove = bp.isVisible
+                    && WindowManager.shared.isWindowStrictlyAbove(topWID: bp.windowNumber, bottomWID: anchor.borderAnchorWID)
+                let borderNeedsOrder = force || !bp.isVisible || !actuallyAbove
+                    || lastBorderLevel != anchor.borderLayer
+                    || lastBorderAnchorWID != anchor.borderAnchorWID
+                if borderNeedsOrder {
+                    bp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                    if bp.level.rawValue != anchor.borderLayer {
+                        bp.level = NSWindow.Level(rawValue: anchor.borderLayer)
+                    }
+                    bp.order(.above, relativeTo: Int(anchor.borderAnchorWID))
+                    lastBorderLevel = anchor.borderLayer
+                    lastBorderAnchorWID = anchor.borderAnchorWID
+                }
+                if let cp = cursorPanel, cp.isVisible {
+                    let cursorAbove = WindowManager.shared.isWindowStrictlyAbove(topWID: cp.windowNumber, bottomWID: CGWindowID(bp.windowNumber))
+                    let cursorNeedsOrder = force || borderNeedsOrder || !cursorAbove
+                        || lastCursorLevel != anchor.cursorLayer
+                        || lastCursorAnchorWID != anchor.cursorAnchorWID
+                    if cursorNeedsOrder {
+                        cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                        if cp.level.rawValue != anchor.cursorLayer {
+                            cp.level = NSWindow.Level(rawValue: anchor.cursorLayer)
+                        }
+                        cp.order(.above, relativeTo: bp.windowNumber)
+                        lastCursorLevel = anchor.cursorLayer
+                        lastCursorAnchorWID = anchor.cursorAnchorWID
+                    }
+                }
             }
         } else {
-            bp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            bp.level = .floating
-            bp.orderFrontRegardless()
+            let borderNeedsOrder = force || !bp.isVisible || lastBorderLevel != NSWindow.Level.floating.rawValue || lastBorderAnchorWID != 0
+            if borderNeedsOrder {
+                bp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                if bp.level != .floating { bp.level = .floating }
+                bp.orderFrontRegardless()
+                lastBorderLevel = NSWindow.Level.floating.rawValue
+                lastBorderAnchorWID = 0
+            }
             if let cp = cursorPanel, cp.isVisible {
-                cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-                cp.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-                cp.orderFrontRegardless()
+                let targetLvl = NSWindow.Level.floating.rawValue + 1
+                if force || borderNeedsOrder || lastCursorLevel != targetLvl || lastCursorAnchorWID != 0 {
+                    cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                    if cp.level.rawValue != targetLvl { cp.level = NSWindow.Level(rawValue: targetLvl) }
+                    cp.orderFrontRegardless()
+                    lastCursorLevel = targetLvl
+                    lastCursorAnchorWID = 0
+                }
             }
         }
     }
@@ -939,14 +1041,14 @@ final class OverlayHUD {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.syncAttachedWindowOnMainThread()
+                self?.syncAttachedWindowOnMainThread(forceReorder: true)
             }
         }
         guard zAnchorTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .milliseconds(140), repeating: .milliseconds(160))
         timer.setEventHandler { [weak self] in
-            self?.syncAttachedWindowOnMainThread()
+            self?.syncAttachedWindowOnMainThread(forceReorder: false)
         }
         zAnchorTimer = timer
         timer.resume()
@@ -961,9 +1063,11 @@ final class OverlayHUD {
         }
     }
 
-    /// Live-syncs window geometry, visibility, and hardware Z-order while HUD is active.
-    private func syncAttachedWindowOnMainThread() {
-        guard let bp = borderPanel, bp.isVisible else {
+    /// Live-syncs window geometry, visibility, and hardware Z-order while HUD session is active.
+    /// Automatically hides when another app completely covers `wid` (0 bleed) and wakes back up the instant
+    /// the user switches back to the target app!
+    private func syncAttachedWindowOnMainThread(forceReorder: Bool = false) {
+        guard sessionActive else {
             stopZAnchorTrackingOnMainThread()
             return
         }
@@ -972,8 +1076,10 @@ final class OverlayHUD {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]],
               let entry = list.first else {
             visLock.withLock { _visibleAtomic = false }
-            bp.orderOut(nil)
+            borderPanel?.orderOut(nil)
             cursorPanel?.orderOut(nil)
+            resetAnchorCacheOnMainThread()
+            sessionActive = false
             stopZAnchorTrackingOnMainThread()
             return
         }
@@ -981,8 +1087,9 @@ final class OverlayHUD {
         let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
         if !onScreen {
             visLock.withLock { _visibleAtomic = false }
-            bp.orderOut(nil)
+            borderPanel?.orderOut(nil)
             cursorPanel?.orderOut(nil)
+            resetAnchorCacheOnMainThread()
             return
         }
 
@@ -995,7 +1102,7 @@ final class OverlayHUD {
                 || abs(liveRect.height - currentBoundsQuartz.height) > 0.5 {
                 currentBoundsQuartz = liveRect
                 let appRect = Self.quartzRectToAppKit(liveRect)
-                bp.setFrame(appRect, display: true)
+                borderPanel?.setFrame(appRect, display: false)
                 borderView?.frame = NSRect(origin: .zero, size: appRect.size)
                 borderView?.update(
                     appName: currentAppName,
@@ -1007,9 +1114,37 @@ final class OverlayHUD {
         }
 
         let vis = WindowManager.shared.visibleFraction(windowID: wid, bounds: currentBoundsQuartz)
-        visLock.withLock { _visibleAtomic = vis >= 0.05 }
+        let isVis = vis >= 0.05
+        visLock.withLock { _visibleAtomic = isVis }
         currentOccludersQuartz = WindowManager.shared.occludingRects(above: wid, within: currentBoundsQuartz)
-        anchorPanelsOnMainThread()
+
+        if !isVis {
+            if borderPanel?.isVisible == true {
+                borderPanel?.orderOut(nil)
+                cursorPanel?.orderOut(nil)
+                resetAnchorCacheOnMainThread()
+            }
+            return
+        }
+
+        // Wake HUD back up smoothly if user switched back to the target app during an active session!
+        let (panel, view) = ensureBorderPanel(quartzBounds: currentBoundsQuartz)
+        view.update(
+            appName: currentAppName,
+            controllingComputer: currentControllingComputer,
+            recording: currentRecording,
+            occludersLocalAppKit: []
+        )
+        let wasHidden = !panel.isVisible
+        if wasHidden {
+            panel.alphaValue = 1.0
+            if let cp = cursorPanel { cp.alphaValue = 1.0 }
+        }
+        anchorPanelsOnMainThread(force: forceReorder || wasHidden)
+        if wasHidden, let cp = cursorPanel, let curPt = currentCursorAppKit {
+            cp.setFrameOrigin(Self.snappedCursorOrigin(for: curPt))
+            orderCursorPanelOnMainThread(cp)
+        }
     }
 
     static func bootstrapAppKitOnMainThread() {
@@ -1055,8 +1190,12 @@ final class OverlayHUD {
         // EXACT window frame — zero outward padding so macOS NEVER clamps or shifts it!
         let appRect = Self.quartzRectToAppKit(quartzBounds)
         if let p = borderPanel, let v = borderView {
-            p.setFrame(appRect, display: true)
-            v.frame = NSRect(origin: .zero, size: appRect.size)
+            let f = p.frame
+            if abs(f.minX - appRect.minX) > 0.5 || abs(f.minY - appRect.minY) > 0.5
+                || abs(f.width - appRect.width) > 0.5 || abs(f.height - appRect.height) > 0.5 {
+                p.setFrame(appRect, display: false)
+                v.frame = NSRect(origin: .zero, size: appRect.size)
+            }
             return (p, v)
         }
         let p = HUDPanel(frame: appRect)
@@ -1106,27 +1245,34 @@ final class OverlayHUD {
             if vis < 0.05 {
                 visLock.withLock { _visibleAtomic = false }
                 DispatchQueue.main.async { [weak self] in
-                    self?.currentTargetWID = wid
-                    self?.currentBoundsQuartz = quartzBounds
-                    self?.currentOccludersQuartz = [quartzBounds]
-                    self?.cancelFadeOut()
-                    self?.stopZAnchorTrackingOnMainThread()
-                    self?.borderPanel?.orderOut(nil)
-                    self?.cursorPanel?.orderOut(nil)
+                    guard let self = self else { return }
+                    self.sessionActive = true
+                    self.currentTargetWID = wid
+                    self.currentAppName = appName
+                    self.currentControllingComputer = controllingComputer
+                    self.currentBoundsQuartz = quartzBounds
+                    self.currentOccludersQuartz = [quartzBounds]
+                    self.currentStatusText = status
+                    self.currentRecording = recording
+                    self.cancelFadeOut()
+                    self.borderPanel?.orderOut(nil)
+                    self.cursorPanel?.orderOut(nil)
+                    self.resetAnchorCacheOnMainThread()
+                    // Keep Z-anchor observer active so switching back to the target app immediately wakes HUD!
+                    self.startZAnchorTrackingOnMainThread()
                 }
                 return
             }
             occluders = WindowManager.shared.occludingRects(above: wid, within: quartzBounds)
         }
         visLock.withLock { _visibleAtomic = true }
-        // Hardware Z-order (level = .normal + order(.above, relativeTo: wid)) handles window occlusion natively
-        // at 120 FPS with zero bleed onto other apps — no manual rectangular mask cutout needed for window targets!
         let localOcc: [CGRect] = (targetWindowID != nil && targetWindowID != 0)
             ? []
             : Self.occludersInLocalAppKit(occluders, targetQuartzBounds: quartzBounds)
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.sessionActive = true
             self.currentTargetWID = targetWindowID
             self.currentAppName = appName
             self.currentControllingComputer = controllingComputer
@@ -1158,6 +1304,28 @@ final class OverlayHUD {
                     panel.animator().alphaValue = 1.0
                 }
             }
+        }
+    }
+
+    /// Zero-flicker status-only update for steps inside a multi-step `act` batch.
+    /// Updates only the cursor status pill without re-framing, redrawing, or re-ordering the border panel!
+    func updateStepStatus(_ status: String, recording: Bool? = nil) {
+        guard enabled, isTargetVisibleOnScreen else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.cancelFadeOut()
+            self.currentStatusText = status
+            if let r = recording { self.currentRecording = r }
+            self.cursorView?.updateStatus(status, recording: self.currentRecording)
+        }
+    }
+
+    /// Extends the active HUD fade-out timer (keeps the app smoothly glowing while the agent calls `windows` or thinks).
+    func keepSessionAlive(seconds: Double = 120.0) {
+        guard enabled else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.sessionActive else { return }
+            self.scheduleFadeOut(after: seconds)
         }
     }
 
@@ -1202,17 +1370,50 @@ final class OverlayHUD {
 
     private func orderCursorPanelOnMainThread(_ cp: HUDPanel) {
         if let wid = currentTargetWID, wid != 0 {
-            cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
-            cp.level = .normal
-            if let bp = borderPanel, bp.isVisible {
-                cp.order(.above, relativeTo: bp.windowNumber)
+            let anchor = WindowManager.shared.hudAnchorInfo(for: wid, bounds: currentBoundsQuartz)
+            if anchor.elevated {
+                let needsOrder = !cp.isVisible
+                    || lastCursorLevel != anchor.cursorLayer
+                    || lastCursorAnchorWID != 0
+                if needsOrder {
+                    cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                    if cp.level.rawValue != anchor.cursorLayer {
+                        cp.level = NSWindow.Level(rawValue: anchor.cursorLayer)
+                    }
+                    cp.orderFrontRegardless()
+                    lastCursorLevel = anchor.cursorLayer
+                    lastCursorAnchorWID = 0
+                }
             } else {
-                cp.order(.above, relativeTo: Int(wid))
+                let aboveBorder = (borderPanel?.isVisible == true)
+                    ? WindowManager.shared.isWindowStrictlyAbove(topWID: cp.windowNumber, bottomWID: CGWindowID(borderPanel!.windowNumber))
+                    : WindowManager.shared.isWindowStrictlyAbove(topWID: cp.windowNumber, bottomWID: anchor.cursorAnchorWID)
+                let needsOrder = !cp.isVisible || !aboveBorder
+                    || lastCursorLevel != anchor.cursorLayer
+                    || lastCursorAnchorWID != anchor.cursorAnchorWID
+                if needsOrder {
+                    cp.collectionBehavior = [.fullScreenAuxiliary, .stationary, .ignoresCycle]
+                    if cp.level.rawValue != anchor.cursorLayer {
+                        cp.level = NSWindow.Level(rawValue: anchor.cursorLayer)
+                    }
+                    if let bp = borderPanel, bp.isVisible {
+                        cp.order(.above, relativeTo: bp.windowNumber)
+                    } else {
+                        cp.order(.above, relativeTo: Int(anchor.cursorAnchorWID))
+                    }
+                    lastCursorLevel = anchor.cursorLayer
+                    lastCursorAnchorWID = anchor.cursorAnchorWID
+                }
             }
         } else {
-            cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            cp.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-            cp.orderFrontRegardless()
+            let targetLvl = NSWindow.Level.floating.rawValue + 1
+            if !cp.isVisible || lastCursorLevel != targetLvl || lastCursorAnchorWID != 0 {
+                cp.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                if cp.level.rawValue != targetLvl { cp.level = NSWindow.Level(rawValue: targetLvl) }
+                cp.orderFrontRegardless()
+                lastCursorLevel = targetLvl
+                lastCursorAnchorWID = 0
+            }
         }
     }
 
@@ -1337,14 +1538,17 @@ final class OverlayHUD {
         }
     }
 
-    func pulseAborted() {
+    func pulseAborted(reason: String = "double_esc") {
         guard enabled else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.currentStatusText = "aborted (Esc×2)"
+            let isMouse = (reason == "mouse_move")
+            let statusLabel = isMouse ? "aborted (mouse)" : "aborted (Esc×2)"
+            let toastLabel = isMouse ? "✋ Mouse Takeover" : "✕ Aborted"
+            self.currentStatusText = statusLabel
             self.currentRecording = true
-            self.cursorView?.updateStatus("aborted (Esc×2)", recording: true)
-            self.cursorView?.showToast("✕ Aborted", borderColor: GoogleLight.red)
+            self.cursorView?.updateStatus(statusLabel, recording: true)
+            self.cursorView?.showToast(toastLabel, borderColor: GoogleLight.red)
             self.scheduleFadeOut(after: 0.65)
         }
     }
@@ -1368,11 +1572,15 @@ final class OverlayHUD {
                 }, completionHandler: { [weak self] in
                     guard let self = self else { return }
                     if (self.borderPanel?.alphaValue ?? 0) < 0.05 {
+                        self.sessionActive = false
                         self.borderPanel?.orderOut(nil)
                         self.stopZAnchorTrackingOnMainThread()
+                        self.resetAnchorCacheOnMainThread()
                     }
                     if (self.cursorPanel?.alphaValue ?? 0) < 0.05 {
                         self.cursorPanel?.orderOut(nil)
+                        self.lastCursorLevel = nil
+                        self.lastCursorAnchorWID = nil
                     }
                 })
             }
@@ -1383,12 +1591,14 @@ final class OverlayHUD {
 
     func hideImmediately() {
         DispatchQueue.main.async { [weak self] in
+            self?.sessionActive = false
             self?.cancelFadeOut()
             self?.stopZAnchorTrackingOnMainThread()
             self?.glideTimer?.cancel()
             self?.glideTimer = nil
             self?.borderPanel?.orderOut(nil)
             self?.cursorPanel?.orderOut(nil)
+            self?.resetAnchorCacheOnMainThread()
         }
     }
 }

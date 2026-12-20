@@ -51,7 +51,7 @@ struct VisionCUAMain {
         let wins = WindowManager.shared.listWindows()
 
         let report: JSONValue = .object([
-            "version": .string("0.1.0"),
+            "version": .string("0.2.9"),
             "permissions": .object([
                 "accessibility": .bool(ax),
                 "screen_recording": .bool(sr)
@@ -62,7 +62,8 @@ struct VisionCUAMain {
                 "SLPSPostEventRecordTo": .bool(sky.hasSLPSPostEvent)
             ]),
             "primary_display": .array([.int(Int(screen.width)), .int(Int(screen.height))]),
-            "window_count": .int(wins.count)
+            "window_count": .int(wins.count),
+            "policy": PolicyGuard.shared.summaryJSON()
         ])
         print(report.toCompactJSONString())
     }
@@ -166,7 +167,7 @@ struct VisionCUAMain {
             // Test 1.0s H.264 micro-video recording
             let rec = try await CaptureEngine.shared.startRecording(target: .window(windowID: win.windowID, pid: win.pid), audio: false)
             try? await Task.sleep(nanoseconds: 800_000_000)
-            if let vid = await CaptureEngine.shared.stopRecording(recorder: rec.recorder, target: .window(windowID: win.windowID, pid: win.pid), audio: false, startWall: rec.startWall) {
+            if let vid = await CaptureEngine.shared.stopRecording(handle: rec, target: .window(windowID: win.windowID, pid: win.pid)) {
                 let sz = (try? FileManager.default.attributesOfItem(atPath: vid.url.path)[.size] as? Int) ?? 0
                 print("Micro-video recorded: \(vid.url.path) (\(vid.frameCount) frames, \(sz / 1024) KB)")
             }
