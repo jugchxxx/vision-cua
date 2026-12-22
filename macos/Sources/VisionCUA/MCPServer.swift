@@ -106,7 +106,8 @@ final class MCPServer {
                     "Workflow: 1) `windows` to find target window_id (including floating panels), 2) `look` (with optional `zoom: [x1,y1,x2,y2]` for 1:1 Retina or `watch_seconds` for .mp4 video+audio clips), " +
                     "3) `act` to batch multiple steps (`click`, `type`, `paste`, `key`, `scroll`, `drag`, `menu`, `focus`) + automatic visual settle and post-action screenshot in a single call. " +
                     "Pass `frame_id` from a zoomed or `screen: true` `look` into `act` (with optional `window_id`/`app`) to map 0..1000 cleanly without manual coordinate conversion. " +
-                    "For foreground apps with hidesOnDeactivate NSPanels (e.g. DaVinci Resolve Fairlight), `keep_focus: true` (default when background=false or op='focus') keeps the app and its panels active across calls."
+                    "For foreground apps with hidesOnDeactivate NSPanels (e.g. DaVinci Resolve Fairlight), `keep_focus: true` (default when background=false or op='focus') keeps the app and its panels active across calls. " +
+                    "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model (e.g. OpenCode Code Mode or another MCP client with image support), pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. Default false."
                 )
             ])
             if let id = id { sendResult(id: id, result: result) }
@@ -238,7 +239,7 @@ final class MCPServer {
                         ]),
                         "inline_image": .object([
                             "type": .string("boolean"),
-                            "description": .string("Include base64 MCP ImageContent in addition to image_path. Default false (saves stdio latency; inspect image_path via read_file).")
+                            "description": .string("Include the capture as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively (e.g. OpenCode Code Mode) receive the screenshot in the same tool result without a read_file round-trip. Default false (image_path only; inspect via read_file).")
                         ]),
                         "overlay": .object([
                             "type": .string("boolean"),
@@ -355,7 +356,7 @@ final class MCPServer {
                         ]),
                         "inline_image": .object([
                             "type": .string("boolean"),
-                            "description": .string("Include base64 MCP ImageContent in addition to image_path. Default false (inspect image_path via read_file).")
+                            "description": .string("Include the post-action screenshot as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively (e.g. OpenCode Code Mode) receive the screenshot in the same tool result without a read_file round-trip. Default false (image_path only; inspect via read_file).")
                         ]),
                         "overlay": .object([
                             "type": .string("boolean"),

@@ -88,6 +88,7 @@ namespace VisionCUA
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` and `include_panels: true` by default — never moves the user's cursor or steals focus, composites floating panels/popups, and auto-routes clicks to same-PID panels). " +
                             "Workflow: 1) `windows` to find target window_id, 2) `look` (with optional `ruler: true`, `zoom: [x1,y1,x2,y2]`, or `watch_seconds`), " +
                             "3) `act` to batch multiple steps (`click`, `move`, `drag`, `scroll`, `type`, `paste`, `key`, `menu`, `wait`, `focus`) + visual settle in a single call. " +
+                            "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model, pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. Default false. " +
                             "Pass `done: true` on the final call to fade out the continuous Google HUD immediately."
                     };
                     if (id != null) SendResult(id, result);
@@ -166,7 +167,7 @@ namespace VisionCUA
                             ["watch_seconds"] = new JsonObject { ["type"] = "number", ["description"] = "Record an H.264 .mp4 micro-video clip (0.5..15s)." },
                             ["audio"] = new JsonObject { ["type"] = "boolean", ["description"] = "Reserved for audio capture compatibility." },
                             ["max_dim"] = new JsonObject { ["type"] = "integer", ["description"] = "Max long-edge pixels (default 1440)." },
-                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include base64 MCP ImageContent. Default false." },
+                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the capture as a base64 MCP ImageContent block in addition to image_path (same tool result, no read_file round-trip for hosts that render MCP images natively). Default false." },
                             ["overlay"] = new JsonObject { ["type"] = "boolean", ["description"] = "Show inner-window Google light HUD (invisible to captures). Default true." },
                             ["done"] = new JsonObject { ["type"] = "boolean", ["description"] = "Set true on final call to fade out HUD immediately. Default false." }
                         }
@@ -229,7 +230,7 @@ namespace VisionCUA
                             ["record"] = new JsonObject { ["type"] = "boolean" },
                             ["audio"] = new JsonObject { ["type"] = "boolean" },
                             ["restore_cursor"] = new JsonObject { ["type"] = "boolean" },
-                            ["inline_image"] = new JsonObject { ["type"] = "boolean" },
+                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the post-action screenshot as a base64 MCP ImageContent block in addition to image_path (same tool result, no read_file round-trip for hosts that render MCP images natively). Default false." },
                             ["overlay"] = new JsonObject { ["type"] = "boolean" },
                             ["done"] = new JsonObject { ["type"] = "boolean" }
                         }

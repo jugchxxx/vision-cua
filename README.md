@@ -64,12 +64,29 @@ Computer Use tools have privileged OS access — VisionCUA is engineered specifi
    - `zoom: [x1, y1, x2, y2]` — 1:1 native-resolution crop with stateful `frame_id`
    - `ax_hints: true` — compact interactive control centers
    - `watch_seconds` (+ `audio: true` on macOS) — hardware H.264 `.mp4` clip
-3. **`act`** — Execute an ordered batch of actions in a single call, wait for live visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `popup_open` / `popup_window_id`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`):
+   - `inline_image: true` — append the capture as a base64 MCP `ImageContent` block in the same tool result (in addition to `image_path`)
+3. **`act`** — Execute an ordered batch of actions in a single call, wait for live visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `popup_open` / `popup_window_id`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`). Supports `inline_image: true` to return the post-action screenshot as a native MCP image block in the same result:
    - Ops: `click` (auto-routes clicks into same-PID floating panels & transient popups, Qt `CheckBox`/`ComboBox`-safe), `move`, `drag` (`button: left|middle|right`, `modifiers`), `scroll` (`dx, dy, modifiers`), `type` (`replace: true` guarded by `ax_guard`/`uia_guard` so non-editable Timeline/Media Pool widgets are never accidentally wiped; optional `force_replace: true`), `paste` (Unicode/Cyrillic-safe clipboard restore), `key` (layout-proof ASCII hotkeys under Russian/non-Latin layouts + fast rapid key batching), `menu` (`path: ["File", "Export", ...]`), `wait`, `focus`
    - `frame_id` — accepts `frame_id` from zoomed OR `screen: true` captures combined with `window_id`/`app` (zero manual coordinate conversion)
    - `keep_focus: true` — keeps apps with `hidesOnDeactivate` panels (e.g. DaVinci Resolve Fairlight) active across calls
    - `keep_zoom: true` — preserves zoomed crop across chained clicks inside small toolbars
    - `done: true` — smoothly fades out the continuous `thinking…` session HUD immediately when finished
+
+### Image delivery: `image_path` vs `inline_image`
+
+By default `look` and `act` return only metadata plus `image_path` (a local capture file), and the agent inspects it with `read_file` / `read`. That works in every host, including Antigravity, but costs an extra tool round-trip per frame.
+
+Hosts that forward MCP `ImageContent` blocks directly to the model (e.g. OpenCode Code Mode, Claude Code, Cursor, and other MCP clients with native image support) can pass **`inline_image: true`** to `look` or `act`. The server then appends the same frame as a base64 `ImageContent` block to the tool result, so one batched `act` call returns both the JSON result (`changed`, `steps`, …) and the screenshot the model actually sees — no save-and-read tax. `image_path` is still returned, and `.mp4` clips (`watch_seconds` / `record: true`) stay file-only via `video_path`.
+
+```jsonc
+// look: one call -> metadata + screenshot as native MCP image content
+{ "window_id": 12345, "inline_image": true }
+
+// act: batch + settle + post-action screenshot in one tool result
+{ "window_id": 12345, "steps": [/* ... */], "inline_image": true, "done": true }
+```
+
+If your harness does not render MCP image blocks into the model context, keep `inline_image` unset (default `false`) and read `image_path` directly. Agents should choose whichever path their runtime supports.
 
 ---
 
