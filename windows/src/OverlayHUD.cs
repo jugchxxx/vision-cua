@@ -542,7 +542,8 @@ namespace VisionCUA
                 using var innerPath = RoundedRectPath(new RectangleF(1.2f, 1.2f, bounds.Width - 2.4f, bounds.Height - 2.4f), 9.5f);
                 g.DrawPath(rimPen, innerPath);
 
-                // Enlarged Dynamic-Island top banner pill ("AGY is using <App>" / "AGY is controlling computer")
+                // Enlarged Dynamic-Island top banner pill ("<Client> is using <App>" / "<Client> is controlling computer")
+                string clientLabel = ClientIdentity.DisplayName;
                 string cleanApp = (appName ?? "").Trim();
                 bool fullCtrl = controllingComputer || cleanApp.Length == 0 || cleanApp.Equals("screen", StringComparison.OrdinalIgnoreCase);
                 string midText = fullCtrl ? (recording ? " is recording " : " is ") : (recording ? " is recording " : " is using ");
@@ -551,10 +552,10 @@ namespace VisionCUA
                 using var boldFont = new Font("Segoe UI", 10.5f, FontStyle.Bold);
                 using var medFont = new Font("Segoe UI", 10.5f, FontStyle.Regular);
                 var sf = StringFormat.GenericTypographic;
-                float w1 = g.MeasureString("AGY", boldFont, PointF.Empty, sf).Width;
+                float w1 = g.MeasureString(clientLabel, boldFont, PointF.Empty, sf).Width;
                 float w2 = g.MeasureString(midText, medFont, PointF.Empty, sf).Width;
                 float w3 = g.MeasureString(endText, boldFont, PointF.Empty, sf).Width;
-                float textH = g.MeasureString("AGY", boldFont, PointF.Empty, sf).Height;
+                float textH = g.MeasureString(clientLabel, boldFont, PointF.Empty, sf).Height;
 
                 float ph = 34f;
                 float pw = Math.Max(150f, w1 + w2 + w3 + 48f);
@@ -582,7 +583,7 @@ namespace VisionCUA
                 float ty = py + (ph - textH) / 2f;
                 using var whiteBrush = new SolidBrush(Color.White);
                 using var mutedBrush = new SolidBrush(Color.FromArgb(245, 184, 199, 226));
-                g.DrawString("AGY", boldFont, whiteBrush, tx, ty, sf);
+                g.DrawString(clientLabel, boldFont, whiteBrush, tx, ty, sf);
                 g.DrawString(midText, medFont, mutedBrush, tx + w1, ty, sf);
                 g.DrawString(endText, boldFont, whiteBrush, tx + w1 + w2, ty, sf);
             }
@@ -716,16 +717,17 @@ namespace VisionCUA
                     g.DrawPath(innerPen, inner);
                 }
 
-                // 4. Enlarged readable glass status bubble right beside dart ("✦ AGY · clicking")
+                // 4. Enlarged readable glass status bubble right beside dart ("✦ <Client> · clicking")
+                string clientLabel = ClientIdentity.DisplayName;
                 string cleanSt = (status ?? "").Trim();
                 if (cleanSt.Length > 28) cleanSt = cleanSt.Substring(0, 28);
                 using var bBold = new Font("Segoe UI", 9.0f, FontStyle.Bold);
                 using var bReg = new Font("Segoe UI", 9.0f, FontStyle.Regular);
                 var sf = StringFormat.GenericTypographic;
-                float aw = g.MeasureString("AGY", bBold, PointF.Empty, sf).Width;
+                float aw = g.MeasureString(clientLabel, bBold, PointF.Empty, sf).Width;
                 float sepW = cleanSt.Length > 0 ? g.MeasureString(" · ", bReg, PointF.Empty, sf).Width : 0f;
                 float stW = cleanSt.Length > 0 ? g.MeasureString(cleanSt, bReg, PointF.Empty, sf).Width : 0f;
-                float thText = g.MeasureString("AGY", bBold, PointF.Empty, sf).Height;
+                float thText = g.MeasureString(clientLabel, bBold, PointF.Empty, sf).Height;
 
                 float px = tip + 15f, py = tip + 19f, ph = 26f;
                 float pw = Math.Clamp(aw + sepW + stW + 38f, 64f, 230f);
@@ -745,7 +747,7 @@ namespace VisionCUA
                 using (var sepBrush = new SolidBrush(Color.FromArgb(220, 148, 166, 200)))
                 using (var sBrush = new SolidBrush(Color.FromArgb(250, 235, 242, 255)))
                 {
-                    g.DrawString("AGY", bBold, wBrush, px + 24f, bty, sf);
+                    g.DrawString(clientLabel, bBold, wBrush, px + 24f, bty, sf);
                     if (cleanSt.Length > 0)
                     {
                         g.DrawString(" · ", bReg, sepBrush, px + 24f + aw, bty, sf);

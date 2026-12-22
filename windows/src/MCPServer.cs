@@ -75,6 +75,7 @@ namespace VisionCUA
             {
                 case "initialize":
                 {
+                    ClientIdentity.Configure(argsObj["clientInfo"]?["name"]?.GetValue<string>());
                     string clientProto = argsObj["protocolVersion"]?.GetValue<string>() ?? "2024-11-05";
                     string proto = (clientProto == "2025-03-26" || clientProto == "2024-11-05") ? clientProto : "2024-11-05";
                     var result = new JsonObject

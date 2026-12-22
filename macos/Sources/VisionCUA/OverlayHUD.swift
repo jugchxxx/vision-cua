@@ -153,6 +153,7 @@ private final class InnerWindowGlowView: NSView {
 
     private var isRecordingStyle = false
     private var lastAppName: String? = nil
+    private var lastClientLabel: String = ""
     private var lastControllingComputer: Bool = false
     private var lastOccludersLocal: [CGRect] = []
     private var lastRenderedSize: CGSize = .zero
@@ -318,8 +319,10 @@ private final class InnerWindowGlowView: NSView {
     }
 
     func update(appName: String?, controllingComputer: Bool, recording: Bool, occludersLocalAppKit: [CGRect]) {
+        let clientLabel = ClientIdentity.displayName
         if hasRendered
             && appName == lastAppName
+            && clientLabel == lastClientLabel
             && controllingComputer == lastControllingComputer
             && recording == isRecordingStyle
             && occludersLocalAppKit == lastOccludersLocal
@@ -330,6 +333,7 @@ private final class InnerWindowGlowView: NSView {
         hasRendered = true
         lastRenderedSize = bounds.size
         lastAppName = appName
+        lastClientLabel = clientLabel
         lastControllingComputer = controllingComputer
         lastOccludersLocal = occludersLocalAppKit
 
@@ -347,14 +351,14 @@ private final class InnerWindowGlowView: NSView {
             pillDotGrad.colors = cols; pillDotGrad.locations = locs
         }
 
-        // Clean, airy native typography: "AGY is using <App>" or "AGY is controlling computer"
+        // Clean, airy native typography: "<Client> is using <App>" or "<Client> is controlling computer"
         let semiFont = NSFont.systemFont(ofSize: 13.0, weight: .semibold)
         let regFont = NSFont.systemFont(ofSize: 13.0, weight: .regular)
         let whiteAttr: [NSAttributedString.Key: Any] = [.font: semiFont, .foregroundColor: NSColor.white, .kern: 0.15]
         let mutedAttr: [NSAttributedString.Key: Any] = [.font: regFont, .foregroundColor: NSColor(calibratedRed: 0.74, green: 0.80, blue: 0.90, alpha: 0.95), .kern: 0.1]
 
         let attrStr = NSMutableAttributedString()
-        attrStr.append(NSAttributedString(string: "AGY", attributes: whiteAttr))
+        attrStr.append(NSAttributedString(string: clientLabel, attributes: whiteAttr))
         let cleanApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if controllingComputer || cleanApp.isEmpty || cleanApp.lowercased() == "screen" {
             attrStr.append(NSAttributedString(string: recording ? " is recording " : " is ", attributes: mutedAttr))
@@ -457,6 +461,7 @@ private final class VirtualCursorView: NSView {
     private let toastText = CrispTextLayer()
     private var customCursorImage: CGImage?
     private var lastStatusString: String = ""
+    private var lastStatusClientLabel: String = ""
     private var lastStatusRecording: Bool = false
     private var hasRenderedStatus: Bool = false
 
@@ -647,7 +652,7 @@ private final class VirtualCursorView: NSView {
             rimGrad.add(rimSpin, forKey: "rimSpin")
         }
 
-        // Crisp, pixel-aligned frosted-glass status bubble right beside the dart ("✦ AGY · clicking")
+        // Crisp, pixel-aligned frosted-glass status bubble right beside the dart ("✦ <Client> · clicking")
         let pillH: CGFloat = 28.0
         badgeLayer.cornerRadius = pillH / 2.0
         badgeLayer.backgroundColor = NSColor(calibratedRed: 0.045, green: 0.055, blue: 0.095, alpha: 0.94).cgColor
@@ -721,12 +726,14 @@ private final class VirtualCursorView: NSView {
     func updateStatus(_ status: String, recording: Bool) {
         let tip = Self.tipOffset
         let clean = String(status.trimmingCharacters(in: .whitespacesAndNewlines).prefix(30))
-        if hasRenderedStatus && clean == lastStatusString && recording == lastStatusRecording {
+        let clientLabel = ClientIdentity.displayName
+        if hasRenderedStatus && clean == lastStatusString && clientLabel == lastStatusClientLabel && recording == lastStatusRecording {
             return
         }
         let recChanged = !hasRenderedStatus || (recording != lastStatusRecording)
         hasRenderedStatus = true
         lastStatusString = clean
+        lastStatusClientLabel = clientLabel
         lastStatusRecording = recording
 
         // Crisp regular/medium weights + tabular digits so 1x 1440p displays stay razor-sharp with zero bold smear
@@ -736,7 +743,7 @@ private final class VirtualCursorView: NSView {
         let sepAttr: [NSAttributedString.Key: Any] = [.font: stFont, .foregroundColor: NSColor(calibratedRed: 0.56, green: 0.64, blue: 0.78, alpha: 0.85)]
         let stAttr: [NSAttributedString.Key: Any] = [.font: stFont, .foregroundColor: NSColor(calibratedRed: 0.91, green: 0.94, blue: 1.0, alpha: 0.97), .kern: 0.1]
 
-        let attr = NSMutableAttributedString(string: "AGY", attributes: agyAttr)
+        let attr = NSMutableAttributedString(string: clientLabel, attributes: agyAttr)
         if !clean.isEmpty {
             attr.append(NSAttributedString(string: " · ", attributes: sepAttr))
             attr.append(NSAttributedString(string: clean, attributes: stAttr))

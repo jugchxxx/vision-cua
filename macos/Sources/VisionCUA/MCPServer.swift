@@ -88,6 +88,7 @@ final class MCPServer {
 
         switch method {
         case "initialize":
+            ClientIdentity.configure(clientInfoName: params["clientInfo"]?["name"]?.stringValue)
             let clientProto = params["protocolVersion"]?.stringValue ?? "2024-11-05"
             let supportedProto = (clientProto == "2025-03-26" || clientProto == "2024-11-05") ? clientProto : "2024-11-05"
             let result: JSONValue = .object([
