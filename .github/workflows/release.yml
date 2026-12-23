@@ -12,16 +12,18 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-15
+    # Build arm64 on Intel runners: GitHub's macOS arm64 pool is frequently capacity-starved
+    # (jobs get cancelled after 15m without ever being acquired), while Intel runners are reliable.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Build macOS release binary (arm64)
+      - name: Build macOS release binary (arm64 cross-compile)
         working-directory: macos
         run: |
-          swift build -c release
-          cp .build/release/vision-cua vision-cua-macos-arm64
+          swift build --build-system native -c release --triple arm64-apple-macosx14.0
+          cp .build/arm64-apple-macosx/release/vision-cua vision-cua-macos-arm64
           chmod +x vision-cua-macos-arm64
-          ./vision-cua-macos-arm64 doctor || true
+          file vision-cua-macos-arm64 | grep -q 'arm64'
       - uses: actions/upload-artifact@v4
         with:
           name: vision-cua-macos-arm64
