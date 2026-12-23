@@ -222,7 +222,7 @@ Set `VISION_CUA_NO_OVERLAY=1` to run completely headless without the visual HUD,
 ```text
 vision-cua/
 ├── macos/                  # Native Swift 5.10+ / macOS 14+ implementation (0% idle CPU, PolicyGuard, 2-mode HUD)
-├── windows/                # Native C# .NET 8 / Win32 + COM UIA + Media Foundation implementation (v0.3.1 parity)
+├── windows/                # Native C# .NET 8 / Win32 + COM UIA + Media Foundation implementation (v0.4.0 parity)
 ├── assets/cursor.svg       # Canonical vector AGY dart cursor
 ├── plugin/                 # Antigravity plugin bundle: plugin.json, AGENTS.md, desktop-cua.md, policy.example.json
 ├── scripts/                # One-command macOS (install.sh) and Windows (install.ps1) installers

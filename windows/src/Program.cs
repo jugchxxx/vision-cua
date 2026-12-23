@@ -29,7 +29,7 @@ namespace VisionCUA
                     var wins = WindowManager.Shared.ListWindows();
                     var report = new JsonObject
                     {
-                        ["version"] = "0.3.1",
+                        ["version"] = "0.4.0",
                         ["platform"] = "windows",
                         ["primary_display"] = new JsonArray(screen.Width, screen.Height),
                         ["window_count"] = wins.Count,
@@ -118,7 +118,7 @@ namespace VisionCUA
             OverlayHUD.Shared.ShowWindowGlow(targetBounds, "3/4 · typing", label, true, false, targetHwnd);
             OverlayHUD.Shared.GlideCursor(p3, 240);
             await Task.Delay(300);
-            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA v0.3.1", "type");
+            OverlayHUD.Shared.ShowActionToast(p3, "⌨ VisionCUA v0.4.0", "type");
             await Task.Delay(950);
 
             OverlayHUD.Shared.ShowWindowGlow(targetBounds, "4/4 · recording ●", label, fullCtrl, true, targetHwnd);
