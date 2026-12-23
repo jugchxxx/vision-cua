@@ -16,8 +16,10 @@ A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Fl
 |---|---|---|---|
 | **True background control** | Yes — UIA/AX + window-bound events; your physical mouse & focus stay free | No — takes over hardware cursor & foreground focus | Foreground-only in Skydive; background Sky relies on persistent `SCStream` |
 | **Multi-step batching + visual settle** | Yes — N steps + GPU frame-diff settle in 1 tool call (`~315ms` click + settle); in-memory `wait_until` (`changed_pct_gt` / `stable_ms` / `popup_open`) inside the batch | 1 action per turn | Per-step loops |
-| **Native OCR without screenshots** | Yes — `look(ocr:true, bbox?)` via macOS **Vision** / Windows **`Windows.Media.Ocr`**, returns text + `0..1000` bboxes; no image file when `inline_image:false` | Not evaluated here | Not evaluated here |
+| **Native OCR without screenshots** | Yes — `look(ocr:true, bbox?)` via macOS **Vision** / Windows **`Windows.Media.Ocr`**, returns text + `0..1000` bboxes; no image file when `inline_image:false` | No built-in OCR — screenshots → Claude vision (28×28 patches) → pixel coords (Anthropic docs); OCR/UI parsing only via side tools/MCP | No built-in OCR — screenshot → Responses API vision → pixel coords (OpenAI Computer Use docs); OCR/UI parsing only via side tools/MCP |
 | **Token-saving verification** | Yes — changed-region crop (`crop_changed`, ≥60px pad, ≥256×256 floor), per-step `noop_step_indices`, `inline_image` MCP `ImageContent` | Not evaluated here | Not evaluated here |
+
+*Competitor OCR cells reflect the official Anthropic vision and OpenAI Computer Use documentation (screenshot → model vision → coordinates loop); separate OCR engines or UI-tree parsing are added only via external tools/MCP.*
 | **Micro-video (`.mp4` + audio)** | Yes — hardware H.264 (`VideoToolbox` / Media Foundation) | Static screenshots only | Static screenshots only |
 | **Qt / DAW / Cyrillic / negative-Y displays** | Yes — same-PID panel & `QMenu`/`QComboBox` routing, layout-proof hotkeys, negative-Y monitors | Fragile on Qt popups & non-Latin hotkey layouts | Fails on negative-Y multi-monitor (`SCStream -3811`) |
 | **Idle CPU & safety** | `0%` idle CPU (`35–60ms` capture), `Esc×2` + mouse takeover, `policy.json` app scoping | Screen polling | Screen polling |
