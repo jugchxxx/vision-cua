@@ -92,8 +92,8 @@ namespace VisionCUA
 
     internal sealed class FrameFingerprint
     {
-        public const int GridW = 32;
-        public const int GridH = 20;
+        public const int GridW = 160;
+        public const int GridH = 100;
         public readonly byte[] Luma;
 
         private FrameFingerprint(byte[] luma) => Luma = luma;
@@ -143,7 +143,7 @@ namespace VisionCUA
                 for (int x = 0; x < GridW; x++)
                 {
                     int delta = Math.Abs(Luma[rowOff + x] - other.Luma[rowOff + x]);
-                    if (delta > 8)
+                    if (delta > 14)
                     {
                         changed++;
                         if (x < minX) minX = x;
@@ -157,10 +157,10 @@ namespace VisionCUA
             if (changed == 0) return (0.0, null);
             return (pct, new[]
             {
-                (int)Math.Round(minX / (double)GridW * 1000.0),
-                (int)Math.Round(minY / (double)GridH * 1000.0),
-                (int)Math.Round((maxX + 1) / (double)GridW * 1000.0),
-                (int)Math.Round((maxY + 1) / (double)GridH * 1000.0)
+                (int)Math.Floor(minX / (double)GridW * 1000.0),
+                (int)Math.Floor(minY / (double)GridH * 1000.0),
+                (int)Math.Ceiling((maxX + 1) / (double)GridW * 1000.0),
+                (int)Math.Ceiling((maxY + 1) / (double)GridH * 1000.0)
             });
         }
     }

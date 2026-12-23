@@ -243,7 +243,7 @@ namespace VisionCUA
                 prevFP = snap.fp;
 
                 long now = sw.ElapsedMilliseconds;
-                if (fromBefore.pct > 0.15)
+                if (fromBefore.pct > 0.005)
                 {
                     sawChange = true;
                     bestDiff = fromBefore;
@@ -287,7 +287,8 @@ namespace VisionCUA
 
             var finalFP = FrameFingerprint.FromBitmap(bestImg);
             var finalDiff = beforeFP.DiffAgainst(finalFP);
-            bool changed = sawChange || finalDiff.pct > 0.12;
+            // 0.005% = one fingerprint cell (160x100 grid): catches single-digit edits in numeric fields too.
+            bool changed = sawChange || finalDiff.pct > 0.005;
             var metrics = new DiffMetrics
             {
                 Changed = changed,

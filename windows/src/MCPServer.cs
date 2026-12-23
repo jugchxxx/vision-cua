@@ -226,7 +226,7 @@ namespace VisionCUA
                                         ["path"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                                         ["modifiers"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                                         ["ms"] = new JsonObject { ["type"] = "integer" },
-                                        ["changed_pct_gt"] = new JsonObject { ["type"] = "number", ["description"] = "wait_until: return as soon as changed_pct vs frame before previous action (or batch start) >= this percent. Already-changed tick 0 exits immediately." },
+                                        ["changed_pct_gt"] = new JsonObject { ["type"] = "number", ["description"] = "wait_until: return as soon as changed_pct vs frame before previous action (or batch start) >= this percent. Tiny single-digit edits can be ~0.01-0.04% — use 0.01 there (or stable_ms). Already-changed tick 0 exits immediately." },
                                         ["stable_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "wait_until: wait until consecutive frame diff stays below stable_pct for this many ms." },
                                         ["stable_pct"] = new JsonObject { ["type"] = "number", ["description"] = "wait_until with stable_ms: per-tick diff threshold percent. Default 0.1." },
                                         ["popup_open"] = new JsonObject { ["type"] = "boolean", ["description"] = "wait_until: wait until a transient popup/menu of the target app is open (true) or closed (false)." },
@@ -1139,7 +1139,7 @@ namespace VisionCUA
                     postTitle = snap.title;
                     metrics = new DiffMetrics
                     {
-                        Changed = diff.pct > 0.12,
+                        Changed = diff.pct > 0.005,
                         ChangedPct = Math.Round(diff.pct, 2),
                         ChangedBBox = diff.bboxNorm,
                         Settled = true,

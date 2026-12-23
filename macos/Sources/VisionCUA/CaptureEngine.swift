@@ -65,7 +65,9 @@ struct FrameFingerprint {
         }
 
         let pct = (Double(changed) / Double(count)) * 100.0
-        guard changed >= 3, maxX >= minX, maxY >= minY else {
+        // Even a single changed fingerprint cell (>14 luma delta) is a real localized change
+        // (e.g. one digit in a numeric field = ~0.01-0.04%), so never drop its bbox.
+        guard changed >= 1, maxX >= minX, maxY >= minY else {
             return (pct, nil)
         }
 
@@ -1098,7 +1100,7 @@ final class CaptureEngine {
                 let fromPrev = prevFP.diff(against: fp)
                 prevFP = fp
 
-                if fromBefore.pct > 0.15 {
+                if fromBefore.pct > 0.005 {
                     sawChange = true
                     bestDiff = fromBefore
                     if fromPrev.pct < 0.25 {
@@ -1137,7 +1139,8 @@ final class CaptureEngine {
 
         let finalFP = FrameFingerprint.from(image: finalImg)
         let finalDiff = beforeFP.diff(against: finalFP)
-        let isChanged = sawChange || finalDiff.pct > 0.12
+        // 0.005% = one fingerprint cell (160x100 grid): catches single-digit edits in numeric fields too.
+        let isChanged = sawChange || finalDiff.pct > 0.005
         let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
 
         let metrics = DiffMetrics(

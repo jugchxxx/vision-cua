@@ -343,7 +343,7 @@ final class MCPServer {
                                     "path": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("For op='menu': macOS menu bar path e.g. ['File', 'Export', 'glTF 2.0'] invoked cleanly in background via AXMenuBar.")]),
                                     "modifiers": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional modifier keys for click, drag, scroll, or key: ['shift', 'cmd', 'alt', 'ctrl'].")]),
                                     "ms": .object(["type": .string("integer"), "description": .string("Sleep duration for wait step")]),
-                                    "changed_pct_gt": .object(["type": .string("number"), "description": .string("wait_until: return as soon as changed_pct vs the frame before the previous action (or batch start) is >= this percent (e.g. 0.5). Already-changed tick 0 exits immediately.")]),
+                                    "changed_pct_gt": .object(["type": .string("number"), "description": .string("wait_until: return as soon as changed_pct vs the frame before the previous action (or batch start) is >= this percent (e.g. 0.5). Tiny single-digit edits can be ~0.01-0.04% — use 0.01 there (or stable_ms). Already-changed tick 0 exits immediately.")]),
                                     "stable_ms": .object(["type": .string("integer"), "description": .string("wait_until: wait until the screen has been stable (consecutive diff < stable_pct) for this many ms.")]),
                                     "stable_pct": .object(["type": .string("number"), "description": .string("wait_until with stable_ms: per-tick diff threshold in percent. Default 0.1.")]),
                                     "popup_open": .object(["type": .string("boolean"), "description": .string("wait_until: wait until a transient popup/menu is open (true) or closed (false) for the target app.")]),
@@ -1379,7 +1379,7 @@ final class MCPServer {
                 postApp = snap.appName
                 postTitle = snap.title
                 metrics = DiffMetrics(
-                    changed: diff.pct > 0.12,
+                    changed: diff.pct > 0.005,
                     changedPct: (diff.pct * 100.0).rounded() / 100.0,
                     changedBBox: diff.bboxNorm,
                     settled: true,
