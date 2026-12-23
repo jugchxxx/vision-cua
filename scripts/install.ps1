@@ -22,7 +22,7 @@ Copy-Item (Join-Path $RepoRoot "plugin\policy.example.json") (Join-Path $PluginD
 $PolicyPath = Join-Path $PluginDir "policy.json"
 if (-not (Test-Path $PolicyPath)) {
     Copy-Item (Join-Path $RepoRoot "plugin\policy.example.json") $PolicyPath -Force
-    Write-Host "Created default safety policy: $PolicyPath (denies password managers, sets terminals read-only)"
+    Write-Host "Created default safety policy: $PolicyPath (denies password managers; terminals and IDE/editor terminal hosts are read-only)"
 }
 Copy-Item (Join-Path $RepoRoot "assets\cursor.svg") (Join-Path $PluginDir "assets\cursor.svg") -Force
 

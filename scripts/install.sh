@@ -16,7 +16,7 @@ cp "$REPO_ROOT/plugin/policy.example.json" "$PLUGIN_DIR/policy.example.json"
 if [ ! -f "$PLUGIN_DIR/policy.json" ]; then
   cp "$REPO_ROOT/plugin/policy.example.json" "$PLUGIN_DIR/policy.json"
   chmod 600 "$PLUGIN_DIR/policy.json"
-  echo "Created default safety policy: $PLUGIN_DIR/policy.json (denies password managers, sets terminals read-only)"
+  echo "Created default safety policy: $PLUGIN_DIR/policy.json (denies password managers; terminals and IDE/editor terminal hosts are read-only)"
 fi
 cp "$REPO_ROOT/assets/cursor.svg" "$PLUGIN_DIR/assets/cursor.svg"
 

@@ -74,9 +74,15 @@ final class PolicyGuard {
     }
 
     private static func matches(_ pattern: String, appName: String, bundleID: String) -> Bool {
-        let p = pattern.lowercased()
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !p.isEmpty else { return false }
-        return appName.lowercased().contains(p) || (!bundleID.isEmpty && bundleID.lowercased().contains(p))
+        let name = appName.lowercased()
+        // Exact basename matching for Windows-style executable patterns (e.g. "Code.exe") so a bare
+        // substring never catches unrelated apps like "OpenCode.exe".
+        if p.hasSuffix(".exe") {
+            return name == p
+        }
+        return name.contains(p) || (!bundleID.isEmpty && bundleID.lowercased().contains(p))
     }
 
     /// Checks whether an operation (`isWrite == false` for `look`, `isWrite == true` for `act`/`launch`/`focus`/`move_resize`)

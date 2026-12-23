@@ -111,9 +111,19 @@ namespace VisionCUA
 
         private static bool Matches(string pattern, string appName, string processPath)
         {
-            string p = pattern.ToLowerInvariant();
+            string p = pattern.Trim().ToLowerInvariant();
             if (p.Length == 0) return false;
-            return appName.ToLowerInvariant().Contains(p)
+            string name = appName.ToLowerInvariant();
+            // Exact executable basename for "*.exe" patterns (e.g. "Code.exe"), never substring:
+            // a plain Contains("code.exe") would also match "OpenCode.exe".
+            if (p.EndsWith(".exe", StringComparison.Ordinal))
+            {
+                if (name == p) return true;
+                if (string.IsNullOrEmpty(processPath)) return false;
+                string baseName = Path.GetFileName(processPath).ToLowerInvariant();
+                return baseName == p;
+            }
+            return name.Contains(p)
                 || (!string.IsNullOrEmpty(processPath) && processPath.ToLowerInvariant().Contains(p));
         }
 
