@@ -6,7 +6,7 @@
 
 *One `act` batch in native Apple Calendar — opening popovers, switching calendar colors via nested native menus, filling titles/locations/notes, and dragging events across days while the physical macOS cursor stays parked untouched on the left (`20:00`).*
 
-A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Flash subagent for **Google Antigravity**, Claude Code, Cursor, and Codex. Instead of wading through 50KB accessibility trees, your agent sees the target window directly, batches multi-step clicks, drags, typing, and native menu calls into a single round-trip, and verifies every action with live visual settle.
+A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Flash subagent for **Google Antigravity**, Claude Code, Cursor, Codex, and Code-Mode hosts like **OpenCode**. Instead of wading through 50KB accessibility trees, your agent sees the target window directly, reads UI text with **native OCR** (Vision on macOS, `Windows.Media.Ocr` on Windows), waits for UI changes with in-memory **`wait_until`** steps, batches multi-step clicks, drags, typing, and native menu calls into a single round-trip, and verifies every action with live visual settle (`crop_changed` for token-saving checks).
 
 ---
 
@@ -15,7 +15,9 @@ A fast, local-only multimodal Computer Use MCP server + bundled `desktop-cua` Fl
 | Capability | **VisionCUA** | Claude Code (Computer Use) | OpenAI Codex (Desktop) |
 |---|---|---|---|
 | **True background control** | Yes — UIA/AX + window-bound events; your physical mouse & focus stay free | No — takes over hardware cursor & foreground focus | Foreground-only in Skydive; background Sky relies on persistent `SCStream` |
-| **Multi-step batching + visual settle** | Yes — N steps + GPU frame-diff settle in 1 tool call (`~315ms` click + settle) | 1 action per turn | Per-step loops |
+| **Multi-step batching + visual settle** | Yes — N steps + GPU frame-diff settle in 1 tool call (`~315ms` click + settle); in-memory `wait_until` (`changed_pct_gt` / `stable_ms` / `popup_open`) inside the batch | 1 action per turn | Per-step loops |
+| **Native OCR without screenshots** | Yes — `look(ocr:true, bbox?)` via macOS **Vision** / Windows **`Windows.Media.Ocr`**, returns text + `0..1000` bboxes; no image file when `inline_image:false` | No (screenshot-only) | No (screenshot-only) |
+| **Token-saving verification** | Yes — changed-region crop (`crop_changed`, ≥60px pad, ≥256×256 floor), per-step `noop_step_indices`, `inline_image` MCP `ImageContent` | Full screenshots | Full screenshots |
 | **Micro-video (`.mp4` + audio)** | Yes — hardware H.264 (`VideoToolbox` / Media Foundation) | Static screenshots only | Static screenshots only |
 | **Qt / DAW / Cyrillic / negative-Y displays** | Yes — same-PID panel & `QMenu`/`QComboBox` routing, layout-proof hotkeys, negative-Y monitors | Fragile on Qt popups & non-Latin hotkey layouts | Fails on negative-Y multi-monitor (`SCStream -3811`) |
 | **Idle CPU & safety** | `0%` idle CPU (`35–60ms` capture), `Esc×2` + mouse takeover, `policy.json` app scoping | Screen polling | Screen polling |
@@ -47,6 +49,8 @@ Computer Use tools have privileged OS access — VisionCUA is engineered specifi
 | **3D / Creative apps (Blender, Resolve, Figma)** | Left/Middle/Right `drag`, `modifiers`, `move`+`key`, `numpad0..9`, Continuous Grab warp guard | Left/Middle/Right `drag`, `modifiers`, `scroll` + modifiers, `numpad0..9`, PerMonitorV2 DPI |
 | **Native Menu Bar (`op: "menu"`)** | Background `AXMenuBar` traversal | Background COM `IUIAutomation` `MenuBar`/`MenuItem` traversal |
 | **Precision targeting** | Normalized `0..1000`, edge-only `ruler`, 1:1 Retina `zoom` + sticky `keep_zoom` | Normalized `0..1000`, edge-only `ruler`, 1:1 native `zoom` + sticky `keep_zoom` |
+| **Native OCR** | In-process `Vision.framework` (`VNRecognizeTextRequest`), ~70–220ms, `bbox` crop + `ocr_correction` auto-off for short/numeric strips, 2× upscale on tiny crops | In-process `Windows.Media.Ocr` (`OcrEngine`) with installed language packs, same `ocr`/`bbox_norm`/`center` 0..1000 schema |
+| **Change detection / verification** | 160×100 luma fingerprint, `changed_pct` + `changed_bbox` (even 1 changed cell ≈ 0.005%), in-memory `wait_until`, `crop_changed`, `verify_steps` → `noop_step_indices` | 160×100 luma fingerprint, same thresholds/API, 2× upscale small OCR crops |
 | **Micro-video (`.mp4`)** | Hardware H.264 `VideoToolbox` / `AVAssetWriter` (+ optional app/system audio) | Native Windows Media Foundation `IMFSinkWriter` H.264 (zero FFmpeg required) |
 | **Live Session HUD** | Strictly inner-window 4-color volumetric glow + 2-mode unobstructed/occlusion Z-order (never sinks behind app, zero bleed) + vector SVG dart `AGY` cursor (`sharingType = .none`, 120s session hold) | Strictly inner-window 4-color volumetric glow + Z-order occlusion cutout (same-PID aware, zero batch flicker, 120s session hold) + vector dart `AGY` cursor (`WDA_EXCLUDEFROMCAPTURE`) |
 | **Safety & Kill-switches** | Global `Esc×2` + foreground physical mouse-move takeover (`CGEventTap`) + hot-reloaded `policy.json` | Global `Esc×2` (`WH_KEYBOARD_LL`) + foreground physical mouse-move takeover (`WH_MOUSE_LL`) + hot-reloaded `policy.json` |
