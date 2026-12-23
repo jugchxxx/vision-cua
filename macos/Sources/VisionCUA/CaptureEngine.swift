@@ -1163,7 +1163,8 @@ final class CaptureEngine {
         drawRuler: Bool = false,
         markers: [(xNorm: Double, yNorm: Double, label: String)] = [],
         usePNG: Bool = false,
-        captureMs: Int = 0
+        captureMs: Int = 0,
+        persist: Bool = true
     ) throws -> RenderedFrame {
         var cropRectNorm = CGRect(x: 0, y: 0, width: 1, height: 1)
         var workingImg = rawImage
@@ -1223,6 +1224,30 @@ final class CaptureEngine {
             throw NSError(domain: "VisionCUA", code: 500, userInfo: [NSLocalizedDescriptionKey: "Failed to make CGImage"])
         }
 
+        let fid = nextFrameID()
+        if !persist {
+            // OCR-only / probe captures: register coordinate space without writing any JPEG/PNG to disk.
+            let vp = ViewportState(
+                frameID: fid,
+                target: target,
+                targetBounds: bounds,
+                cropNorm: cropRectNorm,
+                imageWidth: outW,
+                imageHeight: outH,
+                appName: appName,
+                windowTitle: title,
+                createdAt: CFAbsoluteTimeGetCurrent()
+            )
+            saveViewport(vp)
+            return RenderedFrame(
+                viewport: vp,
+                base64: "",
+                mimeType: "",
+                filePath: "",
+                captureMs: captureMs
+            )
+        }
+
         let wantPNG = usePNG || (zoomNorm != nil)
         let utType: UTType = wantPNG ? .png : .jpeg
         let mimeType = wantPNG ? "image/png" : "image/jpeg"
@@ -1240,7 +1265,6 @@ final class CaptureEngine {
             throw NSError(domain: "VisionCUA", code: 500, userInfo: [NSLocalizedDescriptionKey: "Failed to encode image"])
         }
 
-        let fid = nextFrameID()
         let fileURL = cacheDir.appendingPathComponent("\(fid).\(ext)")
         try? (data as Data).write(to: fileURL)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)

@@ -107,7 +107,9 @@ final class MCPServer {
                     "3) `act` to batch multiple steps (`click`, `type`, `paste`, `key`, `scroll`, `drag`, `menu`, `focus`) + automatic visual settle and post-action screenshot in a single call. " +
                     "Pass `frame_id` from a zoomed or `screen: true` `look` into `act` (with optional `window_id`/`app`) to map 0..1000 cleanly without manual coordinate conversion. " +
                     "For foreground apps with hidesOnDeactivate NSPanels (e.g. DaVinci Resolve Fairlight), `keep_focus: true` (default when background=false or op='focus') keeps the app and its panels active across calls. " +
-                    "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model (e.g. OpenCode Code Mode or another MCP client with image support), pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. Default false."
+                    "Use `look(ocr:true, bbox?:[x1,y1,x2,y2])` for native Vision OCR text + 0..1000 bboxes without needing an image (no file written when inline_image:false; ocr_correction defaults off for short/numeric bbox strips). " +
+                    "Use `act` step op `wait_until` ({changed_pct_gt|stable_ms|popup_open, timeout_ms, poll_ms}) to poll raw frames in memory (baseline = frame before previous action / batch start; timeout fails the step and skips remaining steps), and `act(crop_changed:true)` to inline only the changed region (>=60px padding, >=256x256 floor). " +
+                    "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model (e.g. OpenCode Code Mode or another MCP client with image support), pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. `look` defaults inline_image to true for known image-capable hosts; `act` defaults false (explicit opt-in)."
                 )
             ])
             if let id = id { sendResult(id: id, result: result) }
@@ -187,7 +189,7 @@ final class MCPServer {
             .object([
                 "name": .string("look"),
                 "description": .string(
-                    "Capture a fast screenshot or micro-video (.mp4, optional audio) of a background window (by window_id or app, even when occluded) or full screen. All coordinates are normalized 0..1000. Supports 1:1 Retina zoom crops, optional 0..1000 grid overlay, and compact interactive ax_hints."
+                    "Capture a fast screenshot or micro-video (.mp4, optional audio) of a background window (by window_id or app, even when occluded) or full screen. All coordinates are normalized 0..1000. Supports 1:1 Retina zoom/bbox crops, optional 0..1000 grid overlay, compact interactive ax_hints, and native OCR (ocr:true, optional bbox) returning text + 0..1000 bboxes without needing an image."
                 ),
                 "inputSchema": .object([
                     "type": .string("object"),
@@ -212,6 +214,24 @@ final class MCPServer {
                             "type": .string("array"),
                             "items": .object(["type": .string("number")]),
                             "description": .string("Optional [x1, y1, x2, y2] in 0..1000 to crop at native 1:1 Retina resolution. Pass returned frame_id to `act` to click inside this zoom in 0..1000.")
+                        ]),
+                        "bbox": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("number")]),
+                            "description": .string("Optional [x1, y1, x2, y2] in 0..1000 to capture/OCR only a sub-region (like zoom, but also limits OCR; with ocr:true and inline_image:false no image file is written). OCR bboxes are always returned in full-window 0..1000 coordinates.")
+                        ]),
+                        "ocr": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Run native OCR on the capture (whole window or bbox) and return `ocr: [{text, bbox_norm, center, confidence}]` in full-window 0..1000 coordinates (top-left origin). Default false.")
+                        ]),
+                        "ocr_languages": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Optional OCR language priority list (e.g. [\"ru-RU\", \"en-US\"]). Default [\"ru-RU\", \"en-US\"] filtered to installed recognizers.")
+                        ]),
+                        "ocr_correction": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Vision usesLanguageCorrection. Default auto: disabled for short/numeric bbox regions (where correction mangles digits/abbreviations), enabled for full-window OCR. Set explicitly to override.")
                         ]),
                         "grid": .object([
                             "type": .string("boolean"),
@@ -239,7 +259,7 @@ final class MCPServer {
                         ]),
                         "inline_image": .object([
                             "type": .string("boolean"),
-                            "description": .string("Include the capture as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively (e.g. OpenCode Code Mode) receive the screenshot in the same tool result without a read_file round-trip. Default false (image_path only; inspect via read_file).")
+                            "description": .string("Include the capture as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively (e.g. OpenCode Code Mode) receive the screenshot in the same tool result without a read_file round-trip. Default: true for known image-capable hosts (or VISION_CUA_INLINE_IMAGES=1), false otherwise. With ocr:true and inline_image:false no image file is written.")
                         ]),
                         "overlay": .object([
                             "type": .string("boolean"),
@@ -257,7 +277,7 @@ final class MCPServer {
             .object([
                 "name": .string("act"),
                 "description": .string(
-                    "Execute a batch of GUI actions in a single call, wait for visual settle via live frame diff, and return the post-action screenshot (or .mp4 clip if record=true) with changed_bbox. Targets a background window by default (background=true) using AX + SkyLight PID events without moving the user's cursor or stealing focus. All x/y coordinates are normalized 0..1000."
+                    "Execute a batch of GUI actions in a single call (including wait_until steps that poll screen changes/stability/popups in memory), wait for visual settle via live frame diff, and return the post-action screenshot (or .mp4 clip if record=true) with changed_bbox. Supports crop_changed to inline only the changed region. Targets a background window by default (background=true) using AX + SkyLight PID events without moving the user's cursor or stealing focus. All x/y coordinates are normalized 0..1000."
                 ),
                 "inputSchema": .object([
                     "type": .string("object"),
@@ -303,7 +323,7 @@ final class MCPServer {
                                         "enum": .array([
                                             .string("click"), .string("move"), .string("drag"), .string("scroll"),
                                             .string("type"), .string("paste"), .string("key"), .string("menu"),
-                                            .string("wait"), .string("focus")
+                                            .string("wait"), .string("wait_until"), .string("focus")
                                         ])
                                     ]),
                                     "x": .object(["type": .string("number"), "description": .string("Normalized 0..1000 X")]),
@@ -322,7 +342,13 @@ final class MCPServer {
                                     "key": .object(["type": .string("string"), "description": .string("Key or hotkey combo e.g. 'Return', 'Escape', 'cmd+k', 'numpad0'")]),
                                     "path": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("For op='menu': macOS menu bar path e.g. ['File', 'Export', 'glTF 2.0'] invoked cleanly in background via AXMenuBar.")]),
                                     "modifiers": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Optional modifier keys for click, drag, scroll, or key: ['shift', 'cmd', 'alt', 'ctrl'].")]),
-                                    "ms": .object(["type": .string("integer"), "description": .string("Sleep duration for wait step")])
+                                    "ms": .object(["type": .string("integer"), "description": .string("Sleep duration for wait step")]),
+                                    "changed_pct_gt": .object(["type": .string("number"), "description": .string("wait_until: return as soon as changed_pct vs the frame before the previous action (or batch start) is >= this percent (e.g. 0.5). Already-changed tick 0 exits immediately.")]),
+                                    "stable_ms": .object(["type": .string("integer"), "description": .string("wait_until: wait until the screen has been stable (consecutive diff < stable_pct) for this many ms.")]),
+                                    "stable_pct": .object(["type": .string("number"), "description": .string("wait_until with stable_ms: per-tick diff threshold in percent. Default 0.1.")]),
+                                    "popup_open": .object(["type": .string("boolean"), "description": .string("wait_until: wait until a transient popup/menu is open (true) or closed (false) for the target app.")]),
+                                    "timeout_ms": .object(["type": .string("integer"), "description": .string("wait_until: max wait in ms (default 3000). On timeout the step fails and remaining steps are skipped.")]),
+                                    "poll_ms": .object(["type": .string("integer"), "description": .string("wait_until: polling interval in ms (default 80). Polls raw frames in memory, no JPEG/disk writes.")])
                                 ])
                             ])
                         ]),
@@ -354,9 +380,17 @@ final class MCPServer {
                             "type": .string("boolean"),
                             "description": .string("In foreground mode, restore user's physical cursor after batch. Default true.")
                         ]),
+                        "crop_changed": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Crop the returned image around changed_bbox with >=60px padding and >=256x256 minimum (clamped to window) to save tokens. image_path stays full-frame; crop is described by changed_crop_norm/changed_crop_path and inlined when inline_image=true. Falls back to full frame if nothing/screen-wide changed. Default false.")
+                        ]),
+                        "verify_steps": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Capture a lightweight frame after each mutating step and report 0-based noop_step_indices (steps that changed <0.12% pixels). Costs ~35ms per step; default false.")
+                        ]),
                         "inline_image": .object([
                             "type": .string("boolean"),
-                            "description": .string("Include the post-action screenshot as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively (e.g. OpenCode Code Mode) receive the screenshot in the same tool result without a read_file round-trip. Default false (image_path only; inspect via read_file).")
+                            "description": .string("Include the post-action screenshot (or changed-region crop when crop_changed=true) as a base64 MCP ImageContent block in addition to image_path/path, so hosts that deliver MCP images natively receive it in the same tool result without a read_file round-trip. Default false for act (explicit opt-in avoids burning context in JS loops); image_path only otherwise.")
                         ]),
                         "overlay": .object([
                             "type": .string("boolean"),
@@ -605,14 +639,30 @@ final class MCPServer {
 
         let target = resolved.target
         let zoomNums = args["zoom"]?.arrayValue?.compactMap { $0.doubleValue }
+        let bboxNums = args["bbox"]?.arrayValue?.compactMap { $0.doubleValue }
+        let captureZoomNums = zoomNums ?? bboxNums
         let drawGrid = args["grid"]?.boolValue ?? false
         let drawRuler = args["ruler"]?.boolValue ?? false
         let wantAXHints = args["ax_hints"]?.boolValue ?? false
+        let wantOCR = args["ocr"]?.boolValue ?? false
+        let ocrLanguageReq = args["ocr_languages"]?.arrayValue?.compactMap { $0.stringValue }
+        let ocrCorrectionOverride = args["ocr_correction"]?.boolValue
         let maxDim = args["max_dim"]?.intValue ?? 1440
         let watchSec = args["watch_seconds"]?.doubleValue
         let wantAudio = args["audio"]?.boolValue ?? false
         let showOverlay = args["overlay"]?.boolValue ?? true
         let isDone = args["done"]?.boolValue ?? false
+        let inlineImg = args["inline_image"]?.boolValue ?? ClientIdentity.prefersInlineImages
+        let persistImage = !(wantOCR && !inlineImg && watchSec == nil)
+
+        func parseNormRect(_ nums: [Double]?) -> CGRect? {
+            guard let z = nums, z.count == 4 else { return nil }
+            let x1 = min(max(z[0] / 1000.0, 0.0), 0.999)
+            let y1 = min(max(z[1] / 1000.0, 0.0), 0.999)
+            let x2 = min(max(z[2] / 1000.0, x1 + 0.001), 1.0)
+            let y2 = min(max(z[3] / 1000.0, y1 + 0.001), 1.0)
+            return CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
+        }
 
         do {
             var videoPath: String? = nil
@@ -665,11 +715,12 @@ final class MCPServer {
                 bounds: raw.bounds,
                 appName: raw.appName,
                 title: raw.title,
-                zoomNorm: zoomNums,
+                zoomNorm: captureZoomNums,
                 maxDim: maxDim,
                 drawGrid: drawGrid,
                 drawRuler: drawRuler,
-                captureMs: captureMs
+                captureMs: captureMs,
+                persist: persistImage
             )
 
             var metaObj: [String: JSONValue] = [
@@ -677,9 +728,40 @@ final class MCPServer {
                 "target": .string(target.cacheKey),
                 "app": .string(rendered.viewport.appName ?? "Screen"),
                 "image_size": .array([.int(rendered.viewport.imageWidth), .int(rendered.viewport.imageHeight)]),
-                "image_path": .string(rendered.filePath),
                 "capture_ms": .int(captureMs)
             ]
+            if !rendered.filePath.isEmpty {
+                metaObj["image_path"] = .string(rendered.filePath)
+            }
+            if wantOCR {
+                do {
+                    let bboxRect = parseNormRect(bboxNums)
+                    let zoomRect = parseNormRect(zoomNums)
+                    let ocrRegion = bboxRect ?? zoomRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+                    let pxRect = CGRect(
+                        x: (ocrRegion.minX * Double(raw.image.width)).rounded(.down),
+                        y: (ocrRegion.minY * Double(raw.image.height)).rounded(.down),
+                        width: max(8, (ocrRegion.width * Double(raw.image.width)).rounded()),
+                        height: max(8, (ocrRegion.height * Double(raw.image.height)).rounded())
+                    )
+                    let ocrCrop = raw.image.cropping(to: pxRect) ?? raw.image
+                    // Auto: disable language correction on short/numeric bbox strips where it mangles digits/units.
+                    let autoCorrection = !(bboxRect != nil && (ocrRegion.height < 0.18 || ocrRegion.width < 0.55))
+                    let useCorrection = ocrCorrectionOverride ?? autoCorrection
+                    let ocrRes = try VisionOCR.recognize(
+                        image: ocrCrop,
+                        regionNorm: ocrRegion,
+                        languages: ocrLanguageReq,
+                        languageCorrection: useCorrection
+                    )
+                    metaObj["ocr"] = .array(ocrRes.lines.map { $0.toJSON() })
+                    metaObj["ocr_ms"] = .int(ocrRes.ocrMs)
+                    metaObj["ocr_languages"] = .array(ocrRes.languages.map { .string($0) })
+                    metaObj["ocr_correction"] = .bool(useCorrection)
+                } catch {
+                    metaObj["ocr_error"] = .string(error.localizedDescription)
+                }
+            }
 
             if let title = rendered.viewport.windowTitle, !title.isEmpty {
                 metaObj["title"] = .string(title)
@@ -689,7 +771,7 @@ final class MCPServer {
                 metaObj["pid"] = .int(Int(pid))
                 metaObj["include_panels"] = .bool(incPanels)
             }
-            if zoomNums != nil {
+            if captureZoomNums != nil {
                 let c = rendered.viewport.cropNorm
                 metaObj["crop_norm"] = .array([
                     .int(Int((c.minX * 1000).rounded())),
@@ -712,11 +794,10 @@ final class MCPServer {
                 await CaptureEngine.shared.stopAllStreams()
             }
 
-            let inlineImg = args["inline_image"]?.boolValue ?? false
             return toolSuccess(
                 meta: .object(metaObj),
-                imageBase64: inlineImg ? rendered.base64 : nil,
-                imageMime: inlineImg ? rendered.mimeType : nil
+                imageBase64: (inlineImg && !rendered.base64.isEmpty) ? rendered.base64 : nil,
+                imageMime: (inlineImg && !rendered.base64.isEmpty) ? rendered.mimeType : nil
             )
         } catch {
             return toolError("Capture failed: \(error.localizedDescription). Check macOS Screen Recording permission for Antigravity.")
@@ -771,6 +852,14 @@ final class MCPServer {
         let restoreCursor = args["restore_cursor"]?.boolValue ?? true
         let showOverlay = args["overlay"]?.boolValue ?? true
         let isDone = args["done"]?.boolValue ?? false
+        let cropChanged = args["crop_changed"]?.boolValue ?? false
+        let verifySteps = args["verify_steps"]?.boolValue ?? false
+        // act deliberately defaults inline_image to false (explicit opt-in) so JS loops don't flood context.
+        let inlineImg = args["inline_image"]?.boolValue ?? false
+        let hasMutatingSteps = steps.contains {
+            let o = $0["op"]?.stringValue?.lowercased() ?? ""
+            return ["click", "drag", "scroll", "type", "paste", "key", "menu"].contains(o)
+        }
 
         KillSwitch.shared.ensureStarted()
         KillSwitch.shared.reset()
@@ -779,6 +868,9 @@ final class MCPServer {
         do {
             // 1. Capture pre-action baseline fingerprint (fast ~15ms)
             let before = try await CaptureEngine.shared.grabRawImage(target: target, forceFresh: false)
+            // wait_until baseline = frame BEFORE the previous action (or batch start), so an already-opened
+            // fast popup/menu cannot slip past a wait_until entering after the click.
+            var waitBaselineFP = before.fp
             let targetWindowBounds = resolved.winInfo?.bounds ?? before.bounds
             let targetAppName = resolved.winInfo?.appName ?? before.appName
 
@@ -839,6 +931,9 @@ final class MCPServer {
             var lastRoutedTarget: (wid: CGWindowID, bounds: CGRect, layer: Int)? = nil
             var lastKeyedBackgroundWID: CGWindowID? = nil
             var aborted = false
+            var stopBatch = false
+            var noopStepIndices: [Int] = []
+            var stepCheckFP = before.fp
             let winCenter = CGPoint(x: targetWindowBounds.midX, y: targetWindowBounds.midY)
             let totalSteps = steps.count
 
@@ -898,6 +993,7 @@ final class MCPServer {
                     continue
                 }
                 let stepTag = totalSteps > 1 ? "\(idx + 1)/\(totalSteps) · " : ""
+                let outcomeStartIndex = outcomes.count
 
                 switch op {
                 case "click":
@@ -1108,6 +1204,90 @@ final class MCPServer {
                     try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000)
                     outcomes.append(StepOutcome(op: "wait", ok: true, backend: "sleep", detail: "\(ms)ms"))
 
+                case "wait_until":
+                    let timeoutMs = min(max(step["timeout_ms"]?.intValue ?? 3000, 50), 30_000)
+                    let pollMs = min(max(step["poll_ms"]?.intValue ?? 80, 30), 500)
+                    let changedThreshold = step["changed_pct_gt"]?.doubleValue
+                    let stableMs = step["stable_ms"]?.intValue
+                    let stablePct = step["stable_pct"]?.doubleValue ?? 0.1
+                    let popupWanted = step["popup_open"]?.boolValue
+                    if changedThreshold == nil && stableMs == nil && popupWanted == nil {
+                        outcomes.append(StepOutcome(op: "wait_until", ok: false, backend: "error", detail: "wait_until requires changed_pct_gt, stable_ms, or popup_open"))
+                        stopBatch = true
+                        break
+                    }
+                    if showOverlay && OverlayHUD.shared.isTargetVisibleOnScreen {
+                        OverlayHUD.shared.updateStepStatus("\(stepTag)waiting…")
+                    }
+                    let wStart = CFAbsoluteTimeGetCurrent()
+                    let wDeadline = wStart + Double(timeoutMs) / 1000.0
+                    var matched = false
+                    var timedOut = false
+                    var captureFailed = false
+                    var lastPct = 0.0
+                    var lastFrameFP: FrameFingerprint? = nil
+                    var stablePrevFP: FrameFingerprint? = nil
+                    var stableSince: CFAbsoluteTime? = nil
+
+                    while true {
+                        if KillSwitch.shared.isAborted() { break }
+                        let snap: (image: CGImage, fp: FrameFingerprint, bounds: CGRect, appName: String?, title: String?)
+                        do {
+                            snap = try await CaptureEngine.shared.grabRawImage(target: target, forceFresh: true)
+                        } catch {
+                            captureFailed = true
+                            break
+                        }
+                        let fp = snap.fp
+                        lastFrameFP = fp
+                        let now = CFAbsoluteTimeGetCurrent()
+                        var condOK = true
+
+                        // Baseline is the frame BEFORE the previous action (or batch start), so an already-opened
+                        // fast popup/menu matches immediately at tick 0 instead of hanging until timeout.
+                        if let thr = changedThreshold {
+                            let d = waitBaselineFP.diff(against: fp)
+                            lastPct = d.pct
+                            if d.pct < thr { condOK = false }
+                        }
+                        if let pWant = popupWanted {
+                            let pop = targetPID.flatMap { WindowManager.shared.activePopupWindowOfPid($0) }
+                            if (pop != nil) != pWant { condOK = false }
+                        }
+                        if let stMs = stableMs {
+                            if let p = stablePrevFP {
+                                let d = p.diff(against: fp).pct
+                                if d <= stablePct {
+                                    if stableSince == nil { stableSince = now }
+                                } else {
+                                    stableSince = now
+                                }
+                            } else {
+                                stableSince = now
+                            }
+                            stablePrevFP = fp
+                            if let s = stableSince, (now - s) * 1000.0 < Double(stMs) { condOK = false }
+                        }
+
+                        if condOK { matched = true; break }
+                        if CFAbsoluteTimeGetCurrent() >= wDeadline { timedOut = true; break }
+                        try? await Task.sleep(nanoseconds: UInt64(pollMs) * 1_000_000)
+                    }
+                    let waited = Int(((CFAbsoluteTimeGetCurrent() - wStart) * 1000.0).rounded())
+                    if matched {
+                        // Refresh baseline to this wait's final frame so the NEXT wait_until measures the next action.
+                        if let fp = lastFrameFP { waitBaselineFP = fp }
+                        var details: [String] = ["waited=\(waited)ms"]
+                        if changedThreshold != nil { details.append("changed_pct=\(String(format: "%.2f", lastPct))") }
+                        if stableMs != nil { details.append("stable_ms=\(stableMs!)") }
+                        if let pw = popupWanted { details.append("popup_open=\(pw)") }
+                        outcomes.append(StepOutcome(op: "wait_until", ok: true, backend: "wait_until", detail: details.joined(separator: " ")))
+                    } else {
+                        stopBatch = true
+                        let reason = captureFailed ? "capture_failed" : (timedOut ? "timeout" : "aborted")
+                        outcomes.append(StepOutcome(op: "wait_until", ok: false, backend: "wait_until", detail: "\(reason) after \(waited)ms (last changed_pct=\(String(format: "%.2f", lastPct)))"))
+                    }
+
                 case "focus":
                     didExplicitFocus = true
                     lastKeyedBackgroundWID = nil
@@ -1118,6 +1298,8 @@ final class MCPServer {
                 default:
                     outcomes.append(StepOutcome(op: op, ok: false, backend: "error", detail: "Unsupported op"))
                 }
+
+                if stopBatch { break }
 
                 // Adaptive inter-step breathing room:
                 // - Consecutive rapid keys (Right/BackSpace sequences): 14ms (5x faster 100-step EQ edits!)
@@ -1134,6 +1316,21 @@ final class MCPServer {
                         pauseNs = 32_000_000
                     }
                     try? await Task.sleep(nanoseconds: pauseNs)
+                }
+
+                // Optional per-step no-op verification (explicit flag; costs one raw capture per mutating step).
+                if verifySteps, op != "wait", op != "wait_until", op != "move", op != "focus",
+                   outcomeStartIndex < outcomes.count,
+                   outcomes[outcomeStartIndex].ok,
+                   !["wait", "wait_until", "move", "focus"].contains(op) {
+                    try? await Task.sleep(nanoseconds: 55_000_000)
+                    if let snap = try? await CaptureEngine.shared.grabRawImage(target: target, forceFresh: true) {
+                        let d = stepCheckFP.diff(against: snap.fp)
+                        if d.pct < 0.12 {
+                            noopStepIndices.append(idx)
+                        }
+                        stepCheckFP = snap.fp
+                    }
                 }
             }
 
@@ -1299,12 +1496,81 @@ final class MCPServer {
                 metaObj["video_path"] = .string(vp)
                 metaObj["video_frames"] = .int(videoFrames ?? 0)
             }
+            if verifySteps && !noopStepIndices.isEmpty {
+                metaObj["noop_step_indices"] = .array(noopStepIndices.map { .int($0) })
+            }
+            // Never auto-grab foreground focus; only hint that a background no-op batch may need an explicit retry.
+            if !metrics.changed && !wasAborted && background && hasMutatingSteps {
+                metaObj["suggestion"] = .string("retry_foreground")
+            }
 
-            let inlineImg = args["inline_image"]?.boolValue ?? false
+            var inlineB64: String? = inlineImg ? rendered.base64 : nil
+            var inlineMime: String? = inlineImg ? rendered.mimeType : nil
+            if inlineImg { metaObj["image_kind"] = .string("full") }
+
+            // Optional changed-region crop: >=60px padding, >=256x256 floor, clamped to the frame.
+            if cropChanged, !wasAborted, let bbox = metrics.changedBBox, bbox.count == 4 {
+                let fullScale = min(1.0, 1440.0 / Double(max(postImage.width, postImage.height, 1)))
+                let fullOutW = max(16.0, Double(postImage.width) * fullScale)
+                let fullOutH = max(16.0, Double(postImage.height) * fullScale)
+                var x1 = Double(bbox[0]) / 1000.0 * fullOutW
+                var y1 = Double(bbox[1]) / 1000.0 * fullOutH
+                var x2 = Double(bbox[2]) / 1000.0 * fullOutW
+                var y2 = Double(bbox[3]) / 1000.0 * fullOutH
+                let pad = 60.0
+                let minSize = 256.0
+                x1 -= pad; y1 -= pad; x2 += pad; y2 += pad
+                if x2 - x1 < minSize {
+                    let mid = (x1 + x2) / 2.0
+                    x1 = mid - minSize / 2.0; x2 = mid + minSize / 2.0
+                }
+                if y2 - y1 < minSize {
+                    let mid = (y1 + y2) / 2.0
+                    y1 = mid - minSize / 2.0; y2 = mid + minSize / 2.0
+                }
+                if x1 < 0 { x2 += -x1; x1 = 0 }
+                if y1 < 0 { y2 += -y1; y1 = 0 }
+                if x2 > fullOutW { x1 -= (x2 - fullOutW); x2 = fullOutW }
+                if y2 > fullOutH { y1 -= (y2 - fullOutH); y2 = fullOutH }
+                x1 = max(0, x1); y1 = max(0, y1)
+                x2 = min(fullOutW, x2); y2 = min(fullOutH, y2)
+                let areaFrac = ((x2 - x1) * (y2 - y1)) / max(1.0, fullOutW * fullOutH)
+                if (x2 - x1) >= 64, (y2 - y1) >= 64, areaFrac < 0.92 {
+                    let cropNorm4: [Double] = [
+                        x1 / fullOutW * 1000.0,
+                        y1 / fullOutH * 1000.0,
+                        x2 / fullOutW * 1000.0,
+                        y2 / fullOutH * 1000.0
+                    ]
+                    if let cropped = try? CaptureEngine.shared.renderFrame(
+                        rawImage: postImage,
+                        target: target,
+                        bounds: postBounds,
+                        appName: postApp,
+                        title: postTitle,
+                        zoomNorm: cropNorm4,
+                        maxDim: 1440,
+                        drawGrid: false,
+                        drawRuler: false,
+                        markers: [],
+                        captureMs: totalMs
+                    ) {
+                        metaObj["changed_crop_norm"] = .array(cropNorm4.map { .int(Int($0.rounded())) })
+                        metaObj["changed_crop_path"] = .string(cropped.filePath)
+                        metaObj["changed_crop_size"] = .array([.int(cropped.viewport.imageWidth), .int(cropped.viewport.imageHeight)])
+                        if inlineImg {
+                            inlineB64 = cropped.base64
+                            inlineMime = cropped.mimeType
+                            metaObj["image_kind"] = .string("changed_crop")
+                        }
+                    }
+                }
+            }
+
             return toolSuccess(
                 meta: .object(metaObj),
-                imageBase64: inlineImg ? rendered.base64 : nil,
-                imageMime: inlineImg ? rendered.mimeType : nil
+                imageBase64: inlineB64,
+                imageMime: inlineMime
             )
         } catch {
             return toolError("Action failed: \(error.localizedDescription)")

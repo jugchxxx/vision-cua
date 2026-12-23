@@ -311,7 +311,8 @@ namespace VisionCUA
             bool drawRuler = false,
             List<(double xNorm, double yNorm, string label)>? markers = null,
             bool usePng = false,
-            int captureMs = 0)
+            int captureMs = 0,
+            bool persist = true)
         {
             var cropRectNorm = new RectangleF(0, 0, 1, 1);
             Rectangle srcRect = new Rectangle(0, 0, rawImage.Width, rawImage.Height);
@@ -352,10 +353,35 @@ namespace VisionCUA
                 if (markers != null && markers.Count > 0) DrawClickMarkers(g, outW, outH, markers);
             }
 
+            string fid = NextFrameID();
+            if (!persist)
+            {
+                // OCR-only captures: register the viewport coordinate space, but write no image file/JPEG to disk.
+                var vpOnly = new ViewportState
+                {
+                    FrameID = fid,
+                    Target = target,
+                    TargetBounds = bounds,
+                    CropNorm = cropRectNorm,
+                    ImageWidth = outW,
+                    ImageHeight = outH,
+                    AppName = appName,
+                    WindowTitle = title
+                };
+                SaveViewport(vpOnly);
+                return new RenderedFrame
+                {
+                    Viewport = vpOnly,
+                    Base64 = "",
+                    MimeType = "",
+                    FilePath = "",
+                    CaptureMs = captureMs
+                };
+            }
+
             bool wantPng = usePng || (zoomNorm != null);
             string ext = wantPng ? "png" : "jpg";
             string mime = wantPng ? "image/png" : "image/jpeg";
-            string fid = NextFrameID();
             string filePath = Path.Combine(CacheDir, $"{fid}.{ext}");
 
             byte[] encoded;

@@ -13,6 +13,7 @@ enum ClientIdentity {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return normalize(env.isEmpty ? nil : env)
     }()
+    private static var _prefersInlineImages: Bool = resolveInlinePreference(clientInfoName: nil)
 
     static var displayName: String {
         lock.lock()
@@ -20,13 +21,39 @@ enum ClientIdentity {
         return _displayName
     }
 
+    /// True for hosts known to forward MCP ImageContent natively to the model, or when
+    /// `VISION_CUA_INLINE_IMAGES=1` is set. Used as the default for `look` only (never `act`).
+    static var prefersInlineImages: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _prefersInlineImages
+    }
+
+    private static func resolveInlinePreference(clientInfoName: String?) -> Bool {
+        let env = (ProcessInfo.processInfo.environment["VISION_CUA_INLINE_IMAGES"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["1", "true", "yes", "on"].contains(env) { return true }
+        if ["0", "false", "no", "off"].contains(env) { return false }
+        let key = (clientInfoName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
+        return [
+            "opencode", "opencode-cli", "opencode-desktop", "rune", "rune-opencode",
+            "claude-code", "claude", "claude-cli",
+            "cursor", "cursor-agent", "cursor-cli",
+            "codex", "codex-cli", "openai-codex", "openai-codex-cli"
+        ].contains(key)
+    }
+
     static func configure(clientInfoName: String?) {
         let env = (ProcessInfo.processInfo.environment["VISION_CUA_CLIENT_NAME"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let raw = env.isEmpty ? clientInfoName : env
         let label = normalize(raw)
+        let inlinePref = resolveInlinePreference(clientInfoName: clientInfoName)
         lock.lock()
         _displayName = label
+        _prefersInlineImages = inlinePref
         lock.unlock()
     }
 

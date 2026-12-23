@@ -64,19 +64,57 @@ Computer Use tools have privileged OS access — VisionCUA is engineered specifi
    - `zoom: [x1, y1, x2, y2]` — 1:1 native-resolution crop with stateful `frame_id`
    - `ax_hints: true` — compact interactive control centers
    - `watch_seconds` (+ `audio: true` on macOS) — hardware H.264 `.mp4` clip
-   - `inline_image: true` — append the capture as a base64 MCP `ImageContent` block in the same tool result (in addition to `image_path`)
-3. **`act`** — Execute an ordered batch of actions in a single call, wait for live visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `popup_open` / `popup_window_id`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`). Supports `inline_image: true` to return the post-action screenshot as a native MCP image block in the same result:
-   - Ops: `click` (auto-routes clicks into same-PID floating panels & transient popups, Qt `CheckBox`/`ComboBox`-safe), `move`, `drag` (`button: left|middle|right`, `modifiers`), `scroll` (`dx, dy, modifiers`), `type` (`replace: true` guarded by `ax_guard`/`uia_guard` so non-editable Timeline/Media Pool widgets are never accidentally wiped; optional `force_replace: true`), `paste` (Unicode/Cyrillic-safe clipboard restore), `key` (layout-proof ASCII hotkeys under Russian/non-Latin layouts + fast rapid key batching), `menu` (`path: ["File", "Export", ...]`), `wait`, `focus`
+   - **`ocr: true`** (+ optional `bbox: [x1,y1,x2,y2]`, `ocr_languages: ["ru-RU","en-US"]`, `ocr_correction: bool`) — native OCR directly inside `look` (macOS `Vision.framework` / Windows `Windows.Media.Ocr`), returning `ocr: [{text, bbox_norm, center, confidence?}]` in full-window `0..1000` coords. With `inline_image: false` no JPEG/PNG is written at all. `ocr_correction` defaults to `false` for short/numeric bbox strips (where language correction mangles digits/units) and `true` for full-window OCR (macOS; Windows OCR has no such toggle)
+   - `inline_image: true` — append the capture as a base64 MCP `ImageContent` block in the same tool result (in addition to `image_path`). For known image-capable hosts (OpenCode Code Mode, Claude Code, Cursor, Codex…) `look` defaults to inline; explicit `false` always wins
+3. **`act`** — Execute an ordered batch of actions in a single call, wait for live visual settle, and return `changed`, `changed_pct`, `changed_bbox`, `popup_open` / `popup_window_id`, `image_path` (with click crosshairs), and optional `video_path` (`record: true`). Supports `inline_image: true` (explicit opt-in, default false) to return the post-action screenshot as a native MCP image block in the same result:
+   - Ops: `click` (auto-routes clicks into same-PID floating panels & transient popups, Qt `CheckBox`/`ComboBox`-safe), `move`, `drag` (`button: left|middle|right`, `modifiers`), `scroll` (`dx, dy, modifiers`), `type` (`replace: true` guarded by `ax_guard`/`uia_guard` so non-editable Timeline/Media Pool widgets are never accidentally wiped; optional `force_replace: true`), `paste` (Unicode/Cyrillic-safe clipboard restore), `key` (layout-proof ASCII hotkeys under Russian/non-Latin layouts + fast rapid key batching), `menu` (`path: ["File", "Export", ...]`), `wait`, `wait_until`, `focus`
+   - **`wait_until`** — in-memory polling step, no JPEG/disk writes: `{op: "wait_until", changed_pct_gt: 0.5, timeout_ms: 3000}` waits until the screen changed vs the frame **before the previous action / batch start** (already-changed tick 0 exits immediately, so fast popups can't race past it and hang to timeout); `{op: "wait_until", stable_ms: 300, stable_pct: 0.1, timeout_ms: 5000}` waits for visual stability; `{op: "wait_until", popup_open: true, timeout_ms: 2000}` waits for a transient popup/menu. On timeout the step fails (`ok: false`, `detail` has tried ms/last diff) and remaining steps are skipped. Example: click → wait_until menu changed → click item in one call
+   - **`crop_changed: true`** — optional token saver: inlines only the changed region (full `image_path` stays available). Padding is at least 60px on every side and crop is at least 256×256 (clamped to the frame; falls back to full frame if nothing or >92% of screen changed). Meta reports `changed_crop_norm`, `changed_crop_path`, `changed_crop_size`, and `image_kind: "changed_crop"`
+   - **`verify_steps: true`** — optional per-step no-op detection (~35–55ms/step): returns 0-based `noop_step_indices` for mutating steps that changed <0.12% pixels. When a background batch ends with `changed: false`, `act` only adds `suggestion: "retry_foreground"` — it never auto-steals focus
    - `frame_id` — accepts `frame_id` from zoomed OR `screen: true` captures combined with `window_id`/`app` (zero manual coordinate conversion)
    - `keep_focus: true` — keeps apps with `hidesOnDeactivate` panels (e.g. DaVinci Resolve Fairlight) active across calls
    - `keep_zoom: true` — preserves zoomed crop across chained clicks inside small toolbars
    - `done: true` — smoothly fades out the continuous `thinking…` session HUD immediately when finished
+
+### OCR without screenshots (`look({ocr: true})`)
+
+For text-heavy UI (Qt, Electron, DAWs, Blender, custom canvas) OCR gives deterministic text + click targets without shipping pixels to the model:
+
+```jsonc
+// whole window text, no image file written
+{ "window_id": 12345, "ocr": true, "inline_image": false }
+
+// narrow inspector row: bbox crops capture + OCR; language correction auto-disabled for short/numeric strips
+{ "window_id": 12345, "bbox": [840, 120, 1000, 180], "ocr": true, "inline_image": false }
+// -> ocr: [{ "text": "-12.5 dB", "bbox_norm": [890, 143, 960, 157], "center": [925, 150], "confidence": 0.98 }]
+```
+
+Coordinates are always returned in full-window top-left `0..1000` space (macOS Vision bottom-left origins are converted). OCR runs fast (`~70–220ms` on Apple Silicon Neural Engine; Windows `OcrEngine` uses installed OCR language packs — English + system language by default). Small crops are upscaled 2× automatically for accuracy.
+
+### In-memory `wait_until` and `crop_changed` patterns
+
+```jsonc
+// click -> wait for menu/popup -> click item: ONE call, zero extra screenshots
+{
+  "window_id": 12345,
+  "steps": [
+    { "op": "click", "x": 120, "y": 80 },
+    { "op": "wait_until", "changed_pct_gt": 0.5, "timeout_ms": 2000, "poll_ms": 60 },
+    { "op": "click", "x": 180, "y": 160 },
+    { "op": "wait_until", "stable_ms": 150, "timeout_ms": 1500 }
+  ],
+  "inline_image": true, "crop_changed": true, "done": true
+}
+// -> post-action screenshot is a >=256x256 crop with >=60px context around changed_bbox
+```
 
 ### Image delivery: `image_path` vs `inline_image`
 
 By default `look` and `act` return only metadata plus `image_path` (a local capture file), and the agent inspects it with `read_file` / `read`. That works in every host, including Antigravity, but costs an extra tool round-trip per frame.
 
 Hosts that forward MCP `ImageContent` blocks directly to the model (e.g. OpenCode Code Mode, Claude Code, Cursor, and other MCP clients with native image support) can pass **`inline_image: true`** to `look` or `act`. The server then appends the same frame as a base64 `ImageContent` block to the tool result, so one batched `act` call returns both the JSON result (`changed`, `steps`, …) and the screenshot the model actually sees — no save-and-read tax. `image_path` is still returned, and `.mp4` clips (`watch_seconds` / `record: true`) stay file-only via `video_path`.
+
+To protect context in JS/Code-Mode loops: `look` defaults `inline_image` to **true** for known image-capable hosts (override with `VISION_CUA_INLINE_IMAGES=1|0` or explicit flag), while `act` defaults to **false** — pass `"inline_image": true` explicitly on the final act (and consider `crop_changed: true`). For OCR-only calls (`ocr: true, inline_image: false`) no image file is written at all.
 
 ```jsonc
 // look: one call -> metadata + screenshot as native MCP image content

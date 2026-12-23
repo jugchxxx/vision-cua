@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -87,8 +88,9 @@ namespace VisionCUA
                             "Fast multimodal Windows GUI control using normalized 0..1000 coordinates. " +
                             "Prefer targeting a specific background window via `window_id` or `app` (`background: true` and `include_panels: true` by default — never moves the user's cursor or steals focus, composites floating panels/popups, and auto-routes clicks to same-PID panels). " +
                             "Workflow: 1) `windows` to find target window_id, 2) `look` (with optional `ruler: true`, `zoom: [x1,y1,x2,y2]`, or `watch_seconds`), " +
-                            "3) `act` to batch multiple steps (`click`, `move`, `drag`, `scroll`, `type`, `paste`, `key`, `menu`, `wait`, `focus`) + visual settle in a single call. " +
-                            "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model, pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. Default false. " +
+                            "3) `act` to batch multiple steps (`click`, `move`, `drag`, `scroll`, `type`, `paste`, `key`, `menu`, `wait`, `wait_until`, `focus`) + visual settle in a single call; `wait_until` polls raw frames in memory for changed_pct_gt/stable_ms/popup_open and aborts remaining steps on timeout. " +
+                            "Use `look(ocr:true, bbox?:[x1,y1,x2,y2])` for native Windows OCR text + 0..1000 bboxes without an image, and `act(crop_changed:true)` to inline only the changed region (>=60px padding, >=256x256 floor). " +
+                            "Image delivery: `look` and `act` always return `image_path` (and `video_path` for clips). If your harness delivers MCP ImageContent blocks natively to the model, pass `inline_image: true` to `look`/`act` to receive the screenshot as an image content block in the same tool result and skip the read_file round-trip; otherwise inspect `image_path` with read_file. `look` defaults inline_image for known image-capable hosts; `act` defaults false (explicit opt-in). " +
                             "Pass `done: true` on the final call to fade out the continuous Google HUD immediately."
                     };
                     if (id != null) SendResult(id, result);
@@ -150,7 +152,7 @@ namespace VisionCUA
                 new JsonObject
                 {
                     ["name"] = "look",
-                    ["description"] = "Capture a fast screenshot or H.264 .mp4 micro-video of a background window (even when occluded) or full primary screen. Coordinates are normalized 0..1000.",
+                    ["description"] = "Capture a fast screenshot or H.264 .mp4 micro-video of a background window (even when occluded) or full primary screen. Coordinates are normalized 0..1000. Supports zoom/bbox crops, compact UIA ax_hints, and native Windows OCR (ocr:true, optional bbox) returning text + 0..1000 bboxes without needing an image.",
                     ["inputSchema"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -161,13 +163,17 @@ namespace VisionCUA
                             ["screen"] = new JsonObject { ["type"] = "boolean", ["description"] = "Set true to capture full primary display." },
                             ["include_panels"] = new JsonObject { ["type"] = "boolean", ["description"] = "Composite floating panels, dialogs, and popups of the same app over the target window (without foreign overlapping apps). Default true." },
                             ["zoom"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "number" }, ["description"] = "Optional [x1, y1, x2, y2] in 0..1000 for 1:1 native-res crop." },
+                            ["bbox"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "number" }, ["description"] = "Optional [x1, y1, x2, y2] in 0..1000 to capture/OCR only a sub-region. With ocr:true and inline_image:false no image file is written. OCR bboxes are returned in full-window 0..1000 coordinates." },
+                            ["ocr"] = new JsonObject { ["type"] = "boolean", ["description"] = "Run native Windows OCR (Windows.Media.Ocr) on the capture (whole window or bbox) and return `ocr: [{text, bbox_norm, center}]` in full-window 0..1000 coordinates. Default false." },
+                            ["ocr_languages"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Optional OCR language priority list (e.g. [\"ru-RU\", \"en-US\"]). Filtered to installed Windows OCR recognizers." },
+                            ["ocr_correction"] = new JsonObject { ["type"] = "boolean", ["description"] = "Accepted for cross-platform parity; Windows.Media.Ocr has no language-correction toggle (no-op on Windows)." },
                             ["grid"] = new JsonObject { ["type"] = "boolean", ["description"] = "Overlay full 100..900 coordinate grid. Default false." },
                             ["ruler"] = new JsonObject { ["type"] = "boolean", ["description"] = "Overlay subtle edge-only 0..1000 tick marks (never covers center UI). Default false." },
                             ["ax_hints"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include compact UI Automation interactive controls with 0..1000 centers. Default false." },
                             ["watch_seconds"] = new JsonObject { ["type"] = "number", ["description"] = "Record an H.264 .mp4 micro-video clip (0.5..15s)." },
                             ["audio"] = new JsonObject { ["type"] = "boolean", ["description"] = "Reserved for audio capture compatibility." },
                             ["max_dim"] = new JsonObject { ["type"] = "integer", ["description"] = "Max long-edge pixels (default 1440)." },
-                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the capture as a base64 MCP ImageContent block in addition to image_path (same tool result, no read_file round-trip for hosts that render MCP images natively). Default false." },
+                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the capture as a base64 MCP ImageContent block in addition to image_path (same tool result, no read_file round-trip for hosts that render MCP images natively). Default: true for known image-capable hosts (or VISION_CUA_INLINE_IMAGES=1), false otherwise. With ocr:true and inline_image:false no image file is written." },
                             ["overlay"] = new JsonObject { ["type"] = "boolean", ["description"] = "Show inner-window Google light HUD (invisible to captures). Default true." },
                             ["done"] = new JsonObject { ["type"] = "boolean", ["description"] = "Set true on final call to fade out HUD immediately. Default false." }
                         }
@@ -178,7 +184,7 @@ namespace VisionCUA
                 new JsonObject
                 {
                     ["name"] = "act",
-                    ["description"] = "Execute a batch of GUI actions in one call, wait for live visual settle, and return the post-action screenshot (or .mp4 clip if record=true). Targets a background window by default (background=true) via UIA + Win32 PostMessage without moving the user's cursor.",
+                    ["description"] = "Execute a batch of GUI actions in one call (including in-memory wait_until steps for screen change/stability/popups), wait for live visual settle, and return the post-action screenshot (or .mp4 clip if record=true). Supports crop_changed to inline only the changed region. Targets a background window by default (background=true) via UIA + Win32 PostMessage without moving the user's cursor.",
                     ["inputSchema"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -202,7 +208,7 @@ namespace VisionCUA
                                     ["required"] = new JsonArray("op"),
                                     ["properties"] = new JsonObject
                                     {
-                                        ["op"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("click", "move", "drag", "scroll", "type", "paste", "key", "menu", "wait", "focus") },
+                                        ["op"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("click", "move", "drag", "scroll", "type", "paste", "key", "menu", "wait", "wait_until", "focus") },
                                         ["x"] = new JsonObject { ["type"] = "number" },
                                         ["y"] = new JsonObject { ["type"] = "number" },
                                         ["button"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("left", "right", "middle") },
@@ -219,7 +225,13 @@ namespace VisionCUA
                                         ["key"] = new JsonObject { ["type"] = "string" },
                                         ["path"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                                         ["modifiers"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
-                                        ["ms"] = new JsonObject { ["type"] = "integer" }
+                                        ["ms"] = new JsonObject { ["type"] = "integer" },
+                                        ["changed_pct_gt"] = new JsonObject { ["type"] = "number", ["description"] = "wait_until: return as soon as changed_pct vs frame before previous action (or batch start) >= this percent. Already-changed tick 0 exits immediately." },
+                                        ["stable_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "wait_until: wait until consecutive frame diff stays below stable_pct for this many ms." },
+                                        ["stable_pct"] = new JsonObject { ["type"] = "number", ["description"] = "wait_until with stable_ms: per-tick diff threshold percent. Default 0.1." },
+                                        ["popup_open"] = new JsonObject { ["type"] = "boolean", ["description"] = "wait_until: wait until a transient popup/menu of the target app is open (true) or closed (false)." },
+                                        ["timeout_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "wait_until: max wait ms (default 3000). On timeout the step fails and remaining steps are skipped." },
+                                        ["poll_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "wait_until: polling interval ms (default 80); polls raw frames in memory." }
                                     }
                                 }
                             },
@@ -230,7 +242,9 @@ namespace VisionCUA
                             ["record"] = new JsonObject { ["type"] = "boolean" },
                             ["audio"] = new JsonObject { ["type"] = "boolean" },
                             ["restore_cursor"] = new JsonObject { ["type"] = "boolean" },
-                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the post-action screenshot as a base64 MCP ImageContent block in addition to image_path (same tool result, no read_file round-trip for hosts that render MCP images natively). Default false." },
+                            ["crop_changed"] = new JsonObject { ["type"] = "boolean", ["description"] = "Crop the returned image around changed_bbox with >=60px padding and >=256x256 minimum (clamped to frame). image_path stays full-frame; crop described by changed_crop_norm/changed_crop_path and inlined when inline_image=true. Default false." },
+                            ["verify_steps"] = new JsonObject { ["type"] = "boolean", ["description"] = "Capture a lightweight frame after each mutating step and report 0-based noop_step_indices. Costs ~35-55ms per step; default false." },
+                            ["inline_image"] = new JsonObject { ["type"] = "boolean", ["description"] = "Include the post-action screenshot (or changed-region crop when crop_changed=true) as a base64 MCP ImageContent block in addition to image_path, so hosts that deliver MCP images natively receive it in the same tool result without a read_file round-trip. Default false for act (explicit opt-in avoids burning context in JS loops)." },
                             ["overlay"] = new JsonObject { ["type"] = "boolean" },
                             ["done"] = new JsonObject { ["type"] = "boolean" }
                         }
@@ -288,6 +302,16 @@ namespace VisionCUA
         {
             if (obj[key] is not JsonArray arr) return Array.Empty<string>();
             return arr.Where(n => n != null).Select(n => n!.GetValue<string>()).ToArray();
+        }
+
+        private static RectangleF? ParseNormRect(double[]? nums)
+        {
+            if (nums == null || nums.Length != 4) return null;
+            float x1 = (float)Math.Clamp(nums[0] / 1000.0, 0.0, 0.999);
+            float y1 = (float)Math.Clamp(nums[1] / 1000.0, 0.0, 0.999);
+            float x2 = (float)Math.Clamp(nums[2] / 1000.0, x1 + 0.001, 1.0);
+            float y2 = (float)Math.Clamp(nums[3] / 1000.0, y1 + 0.001, 1.0);
+            return new RectangleF(x1, y1, x2 - x1, y2 - y1);
         }
 
         private JsonObject HandleWindows(JsonObject args)
@@ -465,13 +489,19 @@ namespace VisionCUA
 
             bool includePanels = GetBool(args, "include_panels", true);
             var zoomNums = GetDoubleArray(args, "zoom");
+            var bboxNums = GetDoubleArray(args, "bbox");
+            var captureZoomNums = zoomNums ?? bboxNums;
             bool drawGrid = GetBool(args, "grid", false);
             bool drawRuler = GetBool(args, "ruler", false);
             bool wantAX = GetBool(args, "ax_hints", false);
+            bool wantOcr = GetBool(args, "ocr", false);
+            var ocrLangReq = GetStringArray(args, "ocr_languages");
             int maxDim = GetInt(args, "max_dim", 1440);
             double? watchSec = GetDoubleOpt(args, "watch_seconds");
             bool showOverlay = GetBool(args, "overlay", true);
             bool isDone = GetBool(args, "done", false);
+            bool inlineImg = GetBool(args, "inline_image", ClientIdentity.PrefersInlineImages);
+            bool persistImage = !(wantOcr && !inlineImg && !watchSec.HasValue);
 
             try
             {
@@ -517,7 +547,7 @@ namespace VisionCUA
                     int captureMs = (int)sw.ElapsedMilliseconds;
                     var rendered = CaptureEngine.Shared.RenderFrame(
                         raw.image, target, raw.bounds, raw.appName, raw.title,
-                        zoomNorm: zoomNums, maxDim: maxDim, drawGrid: drawGrid, drawRuler: drawRuler, captureMs: captureMs);
+                        zoomNorm: captureZoomNums, maxDim: maxDim, drawGrid: drawGrid, drawRuler: drawRuler, captureMs: captureMs, persist: persistImage);
 
                     var meta = new JsonObject
                     {
@@ -525,12 +555,12 @@ namespace VisionCUA
                         ["target"] = target.CacheKey,
                         ["app"] = rendered.Viewport.AppName ?? "Screen",
                         ["image_size"] = new JsonArray(rendered.Viewport.ImageWidth, rendered.Viewport.ImageHeight),
-                        ["image_path"] = rendered.FilePath,
                         ["capture_ms"] = captureMs
                     };
+                    if (!string.IsNullOrEmpty(rendered.FilePath)) meta["image_path"] = rendered.FilePath;
                     if (!string.IsNullOrEmpty(rendered.Viewport.WindowTitle)) meta["title"] = rendered.Viewport.WindowTitle;
                     if (!target.IsDisplay) { meta["window_id"] = target.Hwnd.ToInt64(); meta["pid"] = target.Pid; }
-                    if (zoomNums != null)
+                    if (captureZoomNums != null)
                     {
                         var c = rendered.Viewport.CropNorm;
                         meta["crop_norm"] = new JsonArray(
@@ -545,9 +575,34 @@ namespace VisionCUA
                         foreach (var h in hints) hArr.Add(h.ToJson());
                         meta["ax_hints"] = hArr;
                     }
+                    if (wantOcr)
+                    {
+                        try
+                        {
+                            var bboxRect = ParseNormRect(bboxNums);
+                            var zoomRect = ParseNormRect(zoomNums);
+                            var ocrRegion = bboxRect ?? zoomRect ?? new RectangleF(0, 0, 1, 1);
+                            int px = (int)Math.Floor(ocrRegion.X * raw.image.Width);
+                            int py = (int)Math.Floor(ocrRegion.Y * raw.image.Height);
+                            int pw = Math.Max(1, Math.Min(raw.image.Width - px, (int)Math.Round(ocrRegion.Width * raw.image.Width)));
+                            int ph = Math.Max(1, Math.Min(raw.image.Height - py, (int)Math.Round(ocrRegion.Height * raw.image.Height)));
+                            using var cropBmp = raw.image.Clone(new Rectangle(px, py, pw, ph), PixelFormat.Format32bppArgb);
+                            var ocrRes = await WindowsOCR.RecognizeAsync(cropBmp, ocrRegion, ocrLangReq.Length > 0 ? ocrLangReq : null);
+                            var ocrArr = new JsonArray();
+                            foreach (var l in ocrRes.lines) ocrArr.Add(l.ToJson());
+                            meta["ocr"] = ocrArr;
+                            meta["ocr_ms"] = ocrRes.ocrMs;
+                            var langArr = new JsonArray();
+                            foreach (var lg in ocrRes.languages) langArr.Add(lg);
+                            meta["ocr_languages"] = langArr;
+                        }
+                        catch (Exception ex)
+                        {
+                            meta["ocr_error"] = ex.Message;
+                        }
+                    }
 
-                    bool inlineImg = GetBool(args, "inline_image", false);
-                    return ToolSuccess(meta, inlineImg ? rendered.Base64 : null, inlineImg ? rendered.MimeType : null);
+                    return ToolSuccess(meta, (inlineImg && rendered.Base64.Length > 0) ? rendered.Base64 : null, (inlineImg && rendered.Base64.Length > 0) ? rendered.MimeType : null);
                 }
             }
             catch (Exception ex)
@@ -586,6 +641,21 @@ namespace VisionCUA
             bool restoreCursor = GetBool(args, "restore_cursor", true);
             bool showOverlay = GetBool(args, "overlay", true);
             bool isDone = GetBool(args, "done", false);
+            bool cropChanged = GetBool(args, "crop_changed", false);
+            bool verifySteps = GetBool(args, "verify_steps", false);
+            // act deliberately defaults inline_image to false (explicit opt-in) so JS loops don't flood context.
+            bool inlineImg = GetBool(args, "inline_image", false);
+            bool hasMutatingSteps = false;
+            foreach (var st in stepsArr)
+            {
+                if (st is not JsonObject so) continue;
+                string sop = (GetStringOpt(so, "op") ?? "").ToLowerInvariant();
+                if (sop == "click" || sop == "drag" || sop == "scroll" || sop == "type" || sop == "paste" || sop == "key" || sop == "menu")
+                {
+                    hasMutatingSteps = true;
+                    break;
+                }
+            }
 
             // PolicyGuard scoping check (target window or active foreground app in screen mode)
             if (winInfo != null)
@@ -610,6 +680,11 @@ namespace VisionCUA
             {
                 var before = CaptureEngine.Shared.GrabRawImage(target, includePanels);
                 FrameFingerprint beforeFP = before.fp;
+                // wait_until baseline = frame BEFORE the previous action (or batch start), so fast popups can't race past it.
+                FrameFingerprint waitBaselineFP = beforeFP;
+                FrameFingerprint stepCheckFP = beforeFP;
+                var noopStepIndices = new List<int>();
+                bool stopBatch = false;
                 var activeVP = baseVp ?? new ViewportState
                 {
                     FrameID = "live",
@@ -719,6 +794,7 @@ namespace VisionCUA
                         if (stepsArr[idx] is not JsonObject step) continue;
                         string op = (GetStringOpt(step, "op") ?? "").ToLowerInvariant();
                         string stepTag = totalSteps > 1 ? $"{idx + 1}/{totalSteps} · " : "";
+                        int outcomeStartIndex = outcomes.Count;
 
                         switch (op)
                         {
@@ -887,6 +963,95 @@ namespace VisionCUA
                                 break;
                             }
 
+                            case "wait_until":
+                            {
+                                int timeoutMs = Math.Clamp(GetInt(step, "timeout_ms", 3000), 50, 30_000);
+                                int pollMs = Math.Clamp(GetInt(step, "poll_ms", 80), 30, 500);
+                                double? changedThreshold = GetDoubleOpt(step, "changed_pct_gt");
+                                int? stableMsOpt = step["stable_ms"] != null ? GetInt(step, "stable_ms", 0) : (int?)null;
+                                double stablePct = GetDoubleOpt(step, "stable_pct") ?? 0.1;
+                                bool? popupWanted = step["popup_open"] != null ? step["popup_open"]!.GetValue<bool>() : (bool?)null;
+                                if (!changedThreshold.HasValue && !stableMsOpt.HasValue && !popupWanted.HasValue)
+                                {
+                                    outcomes.Add(new StepOutcome { Op = "wait_until", Ok = false, Backend = "error", Detail = "wait_until requires changed_pct_gt, stable_ms, or popup_open" });
+                                    stopBatch = true;
+                                    break;
+                                }
+                                if (showOverlay && OverlayHUD.Shared.IsTargetVisibleOnScreen)
+                                    OverlayHUD.Shared.UpdateStepStatus($"{stepTag}waiting…", wantRecord);
+
+                                long wStart = Environment.TickCount64;
+                                long wDeadline = wStart + timeoutMs;
+                                bool matched = false, timedOut = false, captureFailed = false;
+                                double lastPct = 0.0;
+                                FrameFingerprint? lastFrameFP = null;
+                                FrameFingerprint? stablePrevFP = null;
+                                long? stableSince = null;
+
+                                while (true)
+                                {
+                                    if (KillSwitch.Shared.IsAborted()) break;
+                                    FrameFingerprint fp;
+                                    try
+                                    {
+                                        var snap = CaptureEngine.Shared.GrabRawImage(target, includePanels);
+                                        snap.image.Dispose();
+                                        fp = snap.fp;
+                                    }
+                                    catch { captureFailed = true; break; }
+                                    lastFrameFP = fp;
+                                    long now = Environment.TickCount64;
+                                    bool condOK = true;
+
+                                    // Already changed at tick 0 => instant exit (baseline is pre-previous-action / batch start).
+                                    if (changedThreshold.HasValue)
+                                    {
+                                        var d = waitBaselineFP.DiffAgainst(fp);
+                                        lastPct = d.pct;
+                                        if (d.pct < changedThreshold.Value) condOK = false;
+                                    }
+                                    if (popupWanted.HasValue)
+                                    {
+                                        bool isOpen = targetPid > 0 && WindowManager.Shared.ActivePopupWindowOfPid(targetPid).HasValue;
+                                        if (isOpen != popupWanted.Value) condOK = false;
+                                    }
+                                    if (stableMsOpt.HasValue)
+                                    {
+                                        if (stablePrevFP != null)
+                                        {
+                                            double d = stablePrevFP.DiffAgainst(fp).pct;
+                                            if (d <= stablePct) { if (!stableSince.HasValue) stableSince = now; }
+                                            else stableSince = now;
+                                        }
+                                        else stableSince = now;
+                                        stablePrevFP = fp;
+                                        if (stableSince.HasValue && (now - stableSince.Value) < stableMsOpt.Value) condOK = false;
+                                    }
+
+                                    if (condOK) { matched = true; break; }
+                                    if (Environment.TickCount64 >= wDeadline) { timedOut = true; break; }
+                                    await Task.Delay(pollMs);
+                                }
+
+                                int waited = (int)(Environment.TickCount64 - wStart);
+                                if (matched)
+                                {
+                                    if (lastFrameFP != null) waitBaselineFP = lastFrameFP;
+                                    var details = new List<string> { $"waited={waited}ms" };
+                                    if (changedThreshold.HasValue) details.Add($"changed_pct={lastPct:F2}");
+                                    if (stableMsOpt.HasValue) details.Add($"stable_ms={stableMsOpt.Value}");
+                                    if (popupWanted.HasValue) details.Add($"popup_open={(popupWanted.Value ? "true" : "false")}");
+                                    outcomes.Add(new StepOutcome { Op = "wait_until", Ok = true, Backend = "wait_until", Detail = string.Join(" ", details) });
+                                }
+                                else
+                                {
+                                    stopBatch = true;
+                                    string reason = captureFailed ? "capture_failed" : (timedOut ? "timeout" : "aborted");
+                                    outcomes.Add(new StepOutcome { Op = "wait_until", Ok = false, Backend = "wait_until", Detail = $"{reason} after {waited}ms (last changed_pct={lastPct:F2})" });
+                                }
+                                break;
+                            }
+
                             case "focus":
                             {
                                 var (fOk, fMsg) = WindowManager.Shared.FocusWindow(isWin ? target.Hwnd.ToInt64() : null, before.appName);
@@ -899,11 +1064,29 @@ namespace VisionCUA
                                 break;
                         }
 
+                        if (stopBatch) break;
+
                         if (idx + 1 < totalSteps && op != "wait")
                         {
                             string? nextOp = (stepsArr[idx + 1] as JsonObject)?["op"]?.GetValue<string>()?.ToLowerInvariant();
                             int pauseMs = (op == "key" && nextOp == "key") ? 14 : (op == "click" ? 45 : 30);
                             await Task.Delay(pauseMs);
+                        }
+
+                        // Optional per-step no-op verification (explicit flag; one raw capture per mutating step).
+                        if (verifySteps && op != "wait" && op != "wait_until" && op != "move" && op != "focus"
+                            && outcomeStartIndex < outcomes.Count && outcomes[outcomeStartIndex].Ok)
+                        {
+                            await Task.Delay(55);
+                            try
+                            {
+                                var snap2 = CaptureEngine.Shared.GrabRawImage(target, includePanels);
+                                snap2.image.Dispose();
+                                var d2 = stepCheckFP.DiffAgainst(snap2.fp);
+                                if (d2.pct < 0.12) noopStepIndices.Add(idx);
+                                stepCheckFP = snap2.fp;
+                            }
+                            catch { }
                         }
                     }
                 }
@@ -1039,9 +1222,70 @@ namespace VisionCUA
                             (int)Math.Round(c.Right * 1000), (int)Math.Round(c.Bottom * 1000));
                     }
                     if (videoPath != null) { meta["video_path"] = videoPath; meta["video_frames"] = videoFrames ?? 0; }
+                    if (verifySteps && noopStepIndices.Count > 0)
+                    {
+                        var noopArr = new JsonArray();
+                        foreach (var ni in noopStepIndices) noopArr.Add(ni);
+                        meta["noop_step_indices"] = noopArr;
+                    }
+                    // Never auto-grab foreground focus; only hint that a background no-op batch may need an explicit retry.
+                    if (!metrics.Changed && !finalAborted && background && hasMutatingSteps)
+                        meta["suggestion"] = "retry_foreground";
 
-                    bool inlineImg = GetBool(args, "inline_image", false);
-                    return ToolSuccess(meta, inlineImg ? rendered.Base64 : null, inlineImg ? rendered.MimeType : null);
+                    string? inlineB64 = inlineImg ? rendered.Base64 : null;
+                    string? inlineMime = inlineImg ? rendered.MimeType : null;
+                    if (inlineImg) meta["image_kind"] = "full";
+
+                    // Optional changed-region crop: >=60px padding, >=256x256 floor, clamped to frame.
+                    if (cropChanged && !finalAborted && metrics.ChangedBBox != null && metrics.ChangedBBox.Length == 4)
+                    {
+                        double fullScale = Math.Min(1.0, 1440.0 / Math.Max(Math.Max(postImg.Width, postImg.Height), 1));
+                        double fullOutW = Math.Max(16.0, postImg.Width * fullScale);
+                        double fullOutH = Math.Max(16.0, postImg.Height * fullScale);
+                        double x1 = metrics.ChangedBBox[0] / 1000.0 * fullOutW;
+                        double y1 = metrics.ChangedBBox[1] / 1000.0 * fullOutH;
+                        double x2 = metrics.ChangedBBox[2] / 1000.0 * fullOutW;
+                        double y2 = metrics.ChangedBBox[3] / 1000.0 * fullOutH;
+                        const double pad = 60.0, minSize = 256.0;
+                        x1 -= pad; y1 -= pad; x2 += pad; y2 += pad;
+                        if (x2 - x1 < minSize) { double mid = (x1 + x2) / 2.0; x1 = mid - minSize / 2.0; x2 = mid + minSize / 2.0; }
+                        if (y2 - y1 < minSize) { double mid = (y1 + y2) / 2.0; y1 = mid - minSize / 2.0; y2 = mid + minSize / 2.0; }
+                        if (x1 < 0) { x2 += -x1; x1 = 0; }
+                        if (y1 < 0) { y2 += -y1; y1 = 0; }
+                        if (x2 > fullOutW) { x1 -= (x2 - fullOutW); x2 = fullOutW; }
+                        if (y2 > fullOutH) { y1 -= (y2 - fullOutH); y2 = fullOutH; }
+                        x1 = Math.Max(0, x1); y1 = Math.Max(0, y1);
+                        x2 = Math.Min(fullOutW, x2); y2 = Math.Min(fullOutH, y2);
+                        double areaFrac = ((x2 - x1) * (y2 - y1)) / Math.Max(1.0, fullOutW * fullOutH);
+                        if ((x2 - x1) >= 64 && (y2 - y1) >= 64 && areaFrac < 0.92)
+                        {
+                            double[] cropNorm4 =
+                            {
+                                x1 / fullOutW * 1000.0, y1 / fullOutH * 1000.0,
+                                x2 / fullOutW * 1000.0, y2 / fullOutH * 1000.0
+                            };
+                            try
+                            {
+                                var cropped = CaptureEngine.Shared.RenderFrame(
+                                    postImg, target, postBounds, postApp, postTitle,
+                                    zoomNorm: cropNorm4, maxDim: 1440, captureMs: totalMs);
+                                meta["changed_crop_norm"] = new JsonArray(
+                                    (int)Math.Round(cropNorm4[0]), (int)Math.Round(cropNorm4[1]),
+                                    (int)Math.Round(cropNorm4[2]), (int)Math.Round(cropNorm4[3]));
+                                meta["changed_crop_path"] = cropped.FilePath;
+                                meta["changed_crop_size"] = new JsonArray(cropped.Viewport.ImageWidth, cropped.Viewport.ImageHeight);
+                                if (inlineImg)
+                                {
+                                    inlineB64 = cropped.Base64;
+                                    inlineMime = cropped.MimeType;
+                                    meta["image_kind"] = "changed_crop";
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    return ToolSuccess(meta, inlineB64, inlineMime);
                 }
             }
             catch (Exception ex)
