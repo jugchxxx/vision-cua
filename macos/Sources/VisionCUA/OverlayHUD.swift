@@ -1268,8 +1268,9 @@ final class OverlayHUD {
                     self.borderPanel?.orderOut(nil)
                     self.cursorPanel?.orderOut(nil)
                     self.resetAnchorCacheOnMainThread()
-                    // Keep Z-anchor observer active so switching back to the target app immediately wakes HUD!
+                    // Keep Z-anchor observer active briefly so switching back wakes HUD, with a hard safety fade-out!
                     self.startZAnchorTrackingOnMainThread()
+                    self.scheduleFadeOutOnMainThread(after: 120.0)
                 }
                 return
             }
@@ -1300,6 +1301,8 @@ final class OverlayHUD {
             } else {
                 self.stopZAnchorTrackingOnMainThread()
             }
+            // Safety fallback so a thrown error in the caller can never leave zAnchorTimer running forever
+            self.scheduleFadeOutOnMainThread(after: 120.0)
             if let cp = self.cursorPanel, cp.isVisible {
                 if cp.alphaValue < 0.99 {
                     NSAnimationContext.runAnimationGroup { ctx in
@@ -1571,32 +1574,35 @@ final class OverlayHUD {
     func scheduleFadeOut(after seconds: Double = 1.6) {
         guard enabled else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.cancelFadeOut()
-            let item = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.42
-                    self.borderPanel?.animator().alphaValue = 0.0
-                    self.cursorPanel?.animator().alphaValue = 0.0
-                }, completionHandler: { [weak self] in
-                    guard let self = self else { return }
-                    if (self.borderPanel?.alphaValue ?? 0) < 0.05 {
-                        self.sessionActive = false
-                        self.borderPanel?.orderOut(nil)
-                        self.stopZAnchorTrackingOnMainThread()
-                        self.resetAnchorCacheOnMainThread()
-                    }
-                    if (self.cursorPanel?.alphaValue ?? 0) < 0.05 {
-                        self.cursorPanel?.orderOut(nil)
-                        self.lastCursorLevel = nil
-                        self.lastCursorAnchorWID = nil
-                    }
-                })
-            }
-            self.fadeWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+            self?.scheduleFadeOutOnMainThread(after: seconds)
         }
+    }
+
+    private func scheduleFadeOutOnMainThread(after seconds: Double) {
+        self.cancelFadeOut()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.42
+                self.borderPanel?.animator().alphaValue = 0.0
+                self.cursorPanel?.animator().alphaValue = 0.0
+            }, completionHandler: { [weak self] in
+                guard let self = self else { return }
+                if (self.borderPanel?.alphaValue ?? 0) < 0.05 {
+                    self.sessionActive = false
+                    self.borderPanel?.orderOut(nil)
+                    self.stopZAnchorTrackingOnMainThread()
+                    self.resetAnchorCacheOnMainThread()
+                }
+                if (self.cursorPanel?.alphaValue ?? 0) < 0.05 {
+                    self.cursorPanel?.orderOut(nil)
+                    self.lastCursorLevel = nil
+                    self.lastCursorAnchorWID = nil
+                }
+            })
+        }
+        self.fadeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     func hideImmediately() {

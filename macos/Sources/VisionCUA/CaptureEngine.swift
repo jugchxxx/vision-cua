@@ -413,10 +413,15 @@ private final class HotStreamSession: NSObject, SCStreamOutput, SCStreamDelegate
             return false
         }
         if alreadyStopped { return }
-        let s = self.stream!
-        _ = try? await runWithTimeout(seconds: 1.0, label: "SCStream.stopCapture") {
+        guard let s = self.stream else { return }
+        try? s.removeStreamOutput(self, type: .screen)
+        if captureAudio {
+            try? s.removeStreamOutput(self, type: .audio)
+        }
+        _ = try? await runWithTimeout(seconds: 3.0, label: "SCStream.stopCapture") {
             try await s.stopCapture()
         }
+        self.stream = nil
     }
 
     var isActive: Bool {
@@ -667,10 +672,30 @@ final class CaptureEngine {
     private var reaperTimer: DispatchSourceTimer?
 
     private func reapIdleTargets() {
-        lock.withLock {
+        let now = CFAbsoluteTimeGetCurrent()
+        let orphanedRecs: [ActiveRecordingHandle] = lock.withLock {
             let staleKeys = targetSessions.filter { $0.value.idleSeconds() > 60.0 }.map { $0.key }
             for k in staleKeys {
                 targetSessions.removeValue(forKey: k)
+            }
+            // Also reap any orphaned recordings older than 90s so an abandoned SCStream never pins replayd!
+            let staleRecs = activeRecordings.filter { (now - $0.value.startWall) > 90.0 }
+            for (k, _) in staleRecs {
+                activeRecordings.removeValue(forKey: k)
+            }
+            return Array(staleRecs.values)
+        }
+        if !orphanedRecs.isEmpty {
+            Task.detached(priority: .utility) {
+                for r in orphanedRecs {
+                    r.cancelPump()
+                    if let s = r.audioStream {
+                        s.attachRecorder(nil)
+                        await s.stop()
+                        r.audioStream = nil
+                    }
+                    _ = await r.recorder.finish()
+                }
             }
         }
     }

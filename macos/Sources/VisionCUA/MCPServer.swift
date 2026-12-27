@@ -12,8 +12,7 @@ final class MCPServer {
     private let decoder = JSONDecoder()
 
     func run() async {
-        // Start global double-Esc kill switch if Accessibility is already granted
-        KillSwitch.shared.ensureStarted()
+        // KillSwitch event taps stay lazily created and DISABLED until an active `act` / recording runs (0.00% idle CPU).
 
         // Read stdin on a dedicated background thread so AppKit MainRunLoop stays 120fps smooth
         let lineStream = AsyncStream<Data> { continuation in
@@ -42,6 +41,8 @@ final class MCPServer {
         for await lineData in lineStream {
             await handleMessage(data: lineData)
         }
+        KillSwitch.shared.disarmAll()
+        await CaptureEngine.shared.stopAllStreams()
         OverlayHUD.shared.hideImmediately()
         CaptureEngine.shared.cleanupSessionFiles()
     }
@@ -114,8 +115,14 @@ final class MCPServer {
             ])
             if let id = id { sendResult(id: id, result: result) }
 
-        case "notifications/initialized", "notifications/cancelled":
+        case "notifications/initialized":
             break
+
+        case "notifications/cancelled":
+            KillSwitch.shared.abortExternally(reason: "cancelled")
+            KillSwitch.shared.disarmAll()
+            OverlayHUD.shared.hideImmediately()
+            await CaptureEngine.shared.stopAllStreams()
 
         case "ping":
             if let id = id { sendResult(id: id, result: .object([:])) }
@@ -673,7 +680,9 @@ final class MCPServer {
                 if showOverlay, let w = resolved.winInfo {
                     OverlayHUD.shared.showWindowGlow(quartzBounds: w.bounds, status: wantAudio ? "recording + audio ●" : "recording ●", appName: w.appName, controllingComputer: false, recording: true, targetWindowID: w.windowID)
                 }
+                KillSwitch.shared.arm()
                 KillSwitch.shared.reset()
+                defer { KillSwitch.shared.disarm() }
                 let recHandle = try await CaptureEngine.shared.startRecording(target: target, audio: wantAudio)
                 let deadline = CFAbsoluteTimeGetCurrent() + clamped
                 while CFAbsoluteTimeGetCurrent() < deadline {
@@ -800,6 +809,7 @@ final class MCPServer {
                 imageMime: (inlineImg && !rendered.base64.isEmpty) ? rendered.mimeType : nil
             )
         } catch {
+            if showOverlay { OverlayHUD.shared.scheduleFadeOut(after: 1.0) }
             return toolError("Capture failed: \(error.localizedDescription). Check macOS Screen Recording permission for Antigravity.")
         }
     }
@@ -861,10 +871,14 @@ final class MCPServer {
             return ["click", "drag", "scroll", "type", "paste", "key", "menu"].contains(o)
         }
 
-        KillSwitch.shared.ensureStarted()
+        KillSwitch.shared.arm()
         KillSwitch.shared.reset()
-        defer { KillSwitch.shared.armForegroundMouseAbort(false) }
+        defer {
+            KillSwitch.shared.armForegroundMouseAbort(false)
+            KillSwitch.shared.disarm()
+        }
 
+        var activeRec: ActiveRecordingHandle? = nil
         do {
             // 1. Capture pre-action baseline fingerprint (fast ~15ms)
             let before = try await CaptureEngine.shared.grabRawImage(target: target, forceFresh: false)
@@ -914,7 +928,6 @@ final class MCPServer {
             }
 
             // Optional micro-video recording during batch + settle
-            var activeRec: ActiveRecordingHandle? = nil
             if wantRecord {
                 activeRec = try? await CaptureEngine.shared.startRecording(target: target, audio: wantAudio)
             }
@@ -1404,6 +1417,7 @@ final class MCPServer {
             var videoPath: String? = nil
             var videoFrames: Int? = nil
             if let rec = activeRec {
+                activeRec = nil
                 if let finished = await CaptureEngine.shared.stopRecording(
                     handle: rec,
                     target: target
@@ -1573,6 +1587,11 @@ final class MCPServer {
                 imageMime: inlineMime
             )
         } catch {
+            if let rec = activeRec {
+                activeRec = nil
+                _ = await CaptureEngine.shared.stopRecording(handle: rec, target: target)
+            }
+            if showOverlay { OverlayHUD.shared.scheduleFadeOut(after: 1.0) }
             return toolError("Action failed: \(error.localizedDescription)")
         }
     }

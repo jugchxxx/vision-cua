@@ -12,15 +12,19 @@ final class KillSwitch {
 
     private let lock = NSLock()
     private var started = false
+    private var activeDepth = 0
     private var aborted = false
     private var abortReasonValue: String? = nil
     private var lastEscTime: CFAbsoluteTime = 0
     private var fgMouseAbortArmed = false
     private var fgMouseAccumPx: Double = 0.0
     private var fgMouseLastTime: CFAbsoluteTime = 0
+    private var escTap: CFMachPort? = nil
+    private var mouseTap: CFMachPort? = nil
 
     private init() {}
 
+    /// Starts the background tap RunLoop lazily (taps start DISABLED so idle CPU is 0.00%).
     func ensureStarted() {
         guard AXIsProcessTrusted() else { return }
         lock.lock()
@@ -31,16 +35,30 @@ final class KillSwitch {
         started = true
         lock.unlock()
 
+        let ready = DispatchSemaphore(value: 0)
         Thread.detachNewThread {
-            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-                | CGEventMask(1 << CGEventType.mouseMoved.rawValue)
-            let callback: CGEventTapCallBack = { _, type, event, _ in
+            let escMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+            let escCallback: CGEventTapCallBack = { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    KillSwitch.shared.reEnableIfNeeded(isMouse: false)
+                    return Unmanaged.passUnretained(event)
+                }
                 if type == .keyDown {
                     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
                     if keyCode == 53 { // Escape
                         KillSwitch.shared.recordEscPress()
                     }
-                } else if type == .mouseMoved {
+                }
+                return Unmanaged.passUnretained(event)
+            }
+
+            let mouseMask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+            let mouseCallback: CGEventTapCallBack = { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    KillSwitch.shared.reEnableIfNeeded(isMouse: true)
+                    return Unmanaged.passUnretained(event)
+                }
+                if type == .mouseMoved {
                     // Ignore our own synthetic foreground events (stamped with syntheticEventMagic)
                     if event.getIntegerValueField(.eventSourceUserData) != KillSwitch.syntheticEventMagic {
                         let dx = event.getDoubleValueField(.mouseEventDeltaX)
@@ -50,21 +68,123 @@ final class KillSwitch {
                 }
                 return Unmanaged.passUnretained(event)
             }
-            guard let tap = CGEvent.tapCreate(
+
+            let eTap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
                 options: .listenOnly,
-                eventsOfInterest: mask,
-                callback: callback,
+                eventsOfInterest: escMask,
+                callback: escCallback,
                 userInfo: nil
-            ) else {
+            )
+            let mTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mouseMask,
+                callback: mouseCallback,
+                userInfo: nil
+            )
+
+            guard eTap != nil || mTap != nil else {
+                KillSwitch.shared.markStartFailed()
+                ready.signal()
                 return
             }
-            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
+
+            let rl = CFRunLoopGetCurrent()
+            if let t = eTap {
+                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+                CFRunLoopAddSource(rl, src, .commonModes)
+            }
+            if let t = mTap {
+                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+                CFRunLoopAddSource(rl, src, .commonModes)
+            }
+
+            KillSwitch.shared.installTaps(esc: eTap, mouse: mTap)
+            ready.signal()
             CFRunLoopRun()
         }
+        _ = ready.wait(timeout: .now() + 0.5)
+    }
+
+    private func markStartFailed() {
+        lock.lock()
+        started = false
+        lock.unlock()
+    }
+
+    private func installTaps(esc: CFMachPort?, mouse: CFMachPort?) {
+        lock.lock()
+        escTap = esc
+        mouseTap = mouse
+        let enableEsc = activeDepth > 0
+        let enableMouse = activeDepth > 0 && fgMouseAbortArmed
+        lock.unlock()
+        if let t = esc { CGEvent.tapEnable(tap: t, enable: enableEsc) }
+        if let t = mouse { CGEvent.tapEnable(tap: t, enable: enableMouse) }
+    }
+
+    private func reEnableIfNeeded(isMouse: Bool) {
+        lock.lock()
+        let tap = isMouse ? mouseTap : escTap
+        let shouldEnable = isMouse ? (activeDepth > 0 && fgMouseAbortArmed) : (activeDepth > 0)
+        lock.unlock()
+        if let t = tap, shouldEnable {
+            CGEvent.tapEnable(tap: t, enable: true)
+        }
+    }
+
+    /// Enables the double-Esc kill-switch ONLY for the duration of an active `act` or recording call.
+    /// Pair with `defer { KillSwitch.shared.disarm() }` so idle CPU stays 0.00% with zero WindowServer IPC.
+    func arm() {
+        ensureStarted()
+        lock.lock()
+        activeDepth += 1
+        let tap = escTap
+        lock.unlock()
+        if let t = tap {
+            CGEvent.tapEnable(tap: t, enable: true)
+        }
+    }
+
+    /// Disables event taps immediately once no `act`/recording is running.
+    func disarm() {
+        lock.lock()
+        activeDepth = max(0, activeDepth - 1)
+        let shouldDisable = (activeDepth == 0)
+        if shouldDisable {
+            fgMouseAbortArmed = false
+            fgMouseAccumPx = 0.0
+        }
+        let eTap = escTap
+        let mTap = mouseTap
+        lock.unlock()
+        if shouldDisable {
+            if let t = mTap { CGEvent.tapEnable(tap: t, enable: false) }
+            if let t = eTap { CGEvent.tapEnable(tap: t, enable: false) }
+        }
+    }
+
+    /// Force-disables all taps on shutdown.
+    func disarmAll() {
+        lock.lock()
+        activeDepth = 0
+        fgMouseAbortArmed = false
+        fgMouseAccumPx = 0.0
+        let eTap = escTap
+        let mTap = mouseTap
+        lock.unlock()
+        if let t = mTap { CGEvent.tapEnable(tap: t, enable: false) }
+        if let t = eTap { CGEvent.tapEnable(tap: t, enable: false) }
+    }
+
+    func abortExternally(reason: String = "cancelled") {
+        lock.lock()
+        aborted = true
+        abortReasonValue = reason
+        lock.unlock()
     }
 
     private func recordEscPress() {
@@ -99,11 +219,17 @@ final class KillSwitch {
     }
 
     func armForegroundMouseAbort(_ armed: Bool) {
+        if armed { ensureStarted() }
         lock.lock()
         fgMouseAbortArmed = armed
         fgMouseAccumPx = 0.0
         fgMouseLastTime = CFAbsoluteTimeGetCurrent()
+        let mTap = mouseTap
+        let enableMouse = armed && activeDepth > 0
         lock.unlock()
+        if let t = mTap {
+            CGEvent.tapEnable(tap: t, enable: enableMouse)
+        }
     }
 
     func reset() {
